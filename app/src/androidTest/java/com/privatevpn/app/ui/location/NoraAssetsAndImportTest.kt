@@ -24,7 +24,7 @@ class NoraAssetsAndImportTest {
     @Test
     fun allPackagedLocationImagesDecodeOffline() {
         val images = R.drawable::class.java.fields.filter { it.name.startsWith("nora_location_") }
-        assertEquals("52 preserved backgrounds plus six Bermuda/Vatican frames", 58, images.size)
+        assertEquals("All offline location resources", 67, images.size)
         var totalMs = 0L
         for (image in images) {
             val start = SystemClock.elapsedRealtime()

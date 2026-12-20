@@ -5,10 +5,10 @@
     "libwebp": "1.5.0"
   },
   "policy": "native dimensions; opaque WebP q95; RGBA lossless exact",
-  "asset_count": 58,
-  "source_bytes": 136584805,
-  "shipping_bytes": 26891144,
-  "reduction_percent": 80.3118,
+  "asset_count": 67,
+  "source_bytes": 161645534,
+  "shipping_bytes": 32132666,
+  "reduction_percent": 80.1215,
   "assets": [
     {
       "resource": "nora_location_antarctica1",
@@ -569,6 +569,114 @@
       }
     },
     {
+      "resource": "nora_location_japan1",
+      "source": "assets/backgrounds/masters/nora_location_japan1.png",
+      "source_sha256": "d0d7e94911f24e76eb04c4a4908862cbe2bd59d891e02930866a71f31688557e",
+      "source_bytes": 2539978,
+      "output": "app/src/main/res/drawable-nodpi/nora_location_japan1.webp",
+      "output_sha256": "0949d4f0826f45019611d3004da5308262945c7c9e35f1c553d93e51c5f0b8b0",
+      "output_bytes": 480708,
+      "width": 1672,
+      "height": 941,
+      "mode": "RGB",
+      "parameters": {
+        "lossless": false,
+        "quality": 95,
+        "method": 6,
+        "exact": true
+      }
+    },
+    {
+      "resource": "nora_location_japan2",
+      "source": "assets/backgrounds/masters/nora_location_japan2.png",
+      "source_sha256": "12cb78cf9532319e4a647915d1fc04190d1183f3e9107b091501345b21896141",
+      "source_bytes": 2419386,
+      "output": "app/src/main/res/drawable-nodpi/nora_location_japan2.webp",
+      "output_sha256": "aa584958932ea6308b689e5cd01ea84224cb45127031b03af291d4f04b98fe20",
+      "output_bytes": 442910,
+      "width": 1672,
+      "height": 941,
+      "mode": "RGB",
+      "parameters": {
+        "lossless": false,
+        "quality": 95,
+        "method": 6,
+        "exact": true
+      }
+    },
+    {
+      "resource": "nora_location_japan3",
+      "source": "assets/backgrounds/masters/nora_location_japan3.png",
+      "source_sha256": "e2a78d529a3c7bff85182d3f20a4feb019435a2d731e88a076f6393ba5f818a5",
+      "source_bytes": 3152972,
+      "output": "app/src/main/res/drawable-nodpi/nora_location_japan3.webp",
+      "output_sha256": "16631c3f2d7278bfca9112c23bf855c0b7e636459b254a81429816b90c43cb31",
+      "output_bytes": 723758,
+      "width": 1672,
+      "height": 941,
+      "mode": "RGB",
+      "parameters": {
+        "lossless": false,
+        "quality": 95,
+        "method": 6,
+        "exact": true
+      }
+    },
+    {
+      "resource": "nora_location_korea1",
+      "source": "assets/backgrounds/masters/nora_location_korea1.png",
+      "source_sha256": "98cca434026ec4b7be575a1dc07c0111b9895c8a8107de8ce18f332a460c1ffe",
+      "source_bytes": 2767718,
+      "output": "app/src/main/res/drawable-nodpi/nora_location_korea1.webp",
+      "output_sha256": "686bf117accdc0e5b44e4bf10a3e2b1b2777831c80f953fb788a870f842a1a76",
+      "output_bytes": 556332,
+      "width": 1672,
+      "height": 941,
+      "mode": "RGB",
+      "parameters": {
+        "lossless": false,
+        "quality": 95,
+        "method": 6,
+        "exact": true
+      }
+    },
+    {
+      "resource": "nora_location_korea2",
+      "source": "assets/backgrounds/masters/nora_location_korea2.png",
+      "source_sha256": "24150d3ae8d4774a9622e3fecbf49765b63e41bbab5e662341410e8005a555a2",
+      "source_bytes": 2929013,
+      "output": "app/src/main/res/drawable-nodpi/nora_location_korea2.webp",
+      "output_sha256": "64b4f8510c32af86b8ff4c0f0276d3b6c1c08597d46ae21a4badbf08a20a3670",
+      "output_bytes": 627850,
+      "width": 1672,
+      "height": 941,
+      "mode": "RGB",
+      "parameters": {
+        "lossless": false,
+        "quality": 95,
+        "method": 6,
+        "exact": true
+      }
+    },
+    {
+      "resource": "nora_location_korea3",
+      "source": "assets/backgrounds/masters/nora_location_korea3.png",
+      "source_sha256": "9f9e6fa6b255fd5cf803359779e7fcfd641cc794fd03fe212c81e5dd4eb62320",
+      "source_bytes": 2714697,
+      "output": "app/src/main/res/drawable-nodpi/nora_location_korea3.webp",
+      "output_sha256": "18fe5848c38388b67d23e0d2fa0354097ed7855640861d58049a38ddb2450bb3",
+      "output_bytes": 570570,
+      "width": 1672,
+      "height": 941,
+      "mode": "RGB",
+      "parameters": {
+        "lossless": false,
+        "quality": 95,
+        "method": 6,
+        "exact": true
+      }
+    },
+    {
       "resource": "nora_location_lithuania1",
       "source": "assets/backgrounds/masters/nora_location_lithuania1.png",
       "source_sha256": "dc26e384492b977fc2e399aab57de63311376b9b526f568c0ba88e42c80f399d",
@@ -756,6 +864,60 @@
       "output": "app/src/main/res/drawable-nodpi/nora_location_portugal.webp",
       "output_sha256": "d59b54e406c6c79bbce65afa5b3c72e54eba737d3b3ac4e5e7ded360aa381136",
       "output_bytes": 538512,
+      "width": 1672,
+      "height": 941,
+      "mode": "RGB",
+      "parameters": {
+        "lossless": false,
+        "quality": 95,
+        "method": 6,
+        "exact": true
+      }
+    },
+    {
+      "resource": "nora_location_romania1",
+      "source": "assets/backgrounds/masters/nora_location_romania1.png",
+      "source_sha256": "c2288cdff69eb1f34dbedc6c8f93d5ae65d367edc5f26620541f0c52336e4cd5",
+      "source_bytes": 2631205,
+      "output": "app/src/main/res/drawable-nodpi/nora_location_romania1.webp",
+      "output_sha256": "c64369a611d1bdb5245da57f51099c46b9d4c3dce633461517116e9181862e93",
+      "output_bytes": 532618,
+      "width": 1672,
+      "height": 941,
+      "mode": "RGB",
+      "parameters": {
+        "lossless": false,
+        "quality": 95,
+        "method": 6,
+        "exact": true
+      }
+    },
+    {
+      "resource": "nora_location_romania2",
+      "source": "assets/backgrounds/masters/nora_location_romania2.png",
+      "source_sha256": "45c6a0c3c992d8d3dc47465201f46a36f451f35c01810390c258deab9b7cec72",
+      "source_bytes": 2925524,
+      "output": "app/src/main/res/drawable-nodpi/nora_location_romania2.webp",
+      "output_sha256": "5fb97db564567ac2bb17c423dc35a7273279e227aa2ca6ea66ad69c3eb73c539",
+      "output_bytes": 635454,
+      "width": 1672,
+      "height": 941,
+      "mode": "RGB",
+      "parameters": {
+        "lossless": false,
+        "quality": 95,
+        "method": 6,
+        "exact": true
+      }
+    },
+    {
+      "resource": "nora_location_romania3",
+      "source": "assets/backgrounds/masters/nora_location_romania3.png",
+      "source_sha256": "ed193551430409d117b2c67d59830c9614b5e16199e816c00886fe8e9787ce7a",
+      "source_bytes": 2980236,
+      "output": "app/src/main/res/drawable-nodpi/nora_location_romania3.webp",
+      "output_sha256": "13777293c6b01a0b9b327348fa323cad16dadd9b19c5a354c7633d6f778a43a6",
+      "output_bytes": 671322,
       "width": 1672,
       "height": 941,
       "mode": "RGB",

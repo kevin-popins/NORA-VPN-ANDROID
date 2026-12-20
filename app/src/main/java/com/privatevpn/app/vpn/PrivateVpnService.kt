@@ -1,5 +1,6 @@
 package com.privatevpn.app.vpn
 
+import com.privatevpn.app.core.log.FieldLog
 import com.privatevpn.app.ui.location.noraProfileDisplayName
 
 import com.privatevpn.app.profiles.db.PrivateVpnDatabase
@@ -8,6 +9,9 @@ import com.privatevpn.app.profiles.model.SubscriptionPresentation
 import com.privatevpn.app.profiles.model.userFacingName
 import com.privatevpn.app.profiles.repository.toDomain
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.collect
 import android.app.Notification
@@ -29,6 +33,7 @@ import com.privatevpn.app.core.backend.xray.XrayBackendLauncher
 import com.privatevpn.app.core.backend.xray.XrayBinaryManager
 import com.privatevpn.app.core.dns.DefaultDnsProvider
 import com.privatevpn.app.vpn.dataplane.Tun2ProxyDataPlane
+import com.privatevpn.app.vpn.tunnel.TunnelDataPlaneOptions
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -36,19 +41,11 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import java.io.File
-import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class PrivateVpnService : VpnService() {
-
-    private data class DataPlaneRequest(
-        val socksHost: String,
-        val socksPort: Int,
-        val socksUsername: String,
-        val socksPassword: String
-    )
 
     private data class PrivateSessionPolicy(
         val enabled: Boolean,
@@ -63,8 +60,9 @@ class PrivateVpnService : VpnService() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
     private val xrayBinaryManager by lazy { XrayBinaryManager(this) }
     private val xrayBackendLauncher by lazy { XrayBackendLauncher() }
-    private val dataPlaneManager = Tun2ProxyDataPlane(::appendRuntimeLog)
+    private val dataPlaneManager by lazy { Tun2ProxyDataPlane(applicationContext, ::appendRuntimeLog) }
     private val connectLock = Any()
+    private val disconnectRequested = AtomicBoolean()
 
     @Volatile
     private var handlingFailure = false
@@ -78,7 +76,7 @@ class PrivateVpnService : VpnService() {
 
     @Volatile private var endpointProtectionEnabled = false
     private var protectionObserver: Job? = null
-    private var protectionDatabase: PrivateVpnDatabase? = null
+    private val protectionDatabase by lazy { PrivateVpnDatabase.shared(applicationContext) }
 
     @Volatile
     private var activeRuntimeToken: String? = null
@@ -86,45 +84,62 @@ class PrivateVpnService : VpnService() {
     override fun onCreate() {
         super.onCreate()
         serviceRunning.set(true)
+        FieldLog.event("xray_service_created")
     }
+
+    private val destroyed = AtomicBoolean()
+    private val revoked = AtomicBoolean()
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_CONNECT -> {
-                val dns = intent.getStringArrayListExtra(EXTRA_DNS_SERVERS)?.toList().orEmpty()
-                val runtimeConfig = intent.getStringExtra(EXTRA_RUNTIME_CONFIG).orEmpty()
-                val profileId = intent.getStringExtra(EXTRA_PROFILE_ID).orEmpty()
-                val profileName = intent.getStringExtra(EXTRA_PROFILE_NAME)?.trim()
-                    ?.takeIf { it.isNotBlank() }
-                val dataPlaneRequest = DataPlaneRequest(
-                    socksHost = intent.getStringExtra(EXTRA_DATAPLANE_SOCKS_HOST).orEmpty(),
-                    socksPort = intent.getIntExtra(EXTRA_DATAPLANE_SOCKS_PORT, -1),
-                    socksUsername = intent.getStringExtra(EXTRA_DATAPLANE_SOCKS_USERNAME).orEmpty(),
-                    socksPassword = intent.getStringExtra(EXTRA_DATAPLANE_SOCKS_PASSWORD).orEmpty()
-                )
-                val privateSessionPolicy = PrivateSessionPolicy(
-                    enabled = intent.getBooleanExtra(EXTRA_PRIVATE_SESSION_ENABLED, false),
-                    trustedPackages = intent.getStringArrayListExtra(EXTRA_PRIVATE_SESSION_TRUSTED_PACKAGES)
-                        ?.toSet()
-                        .orEmpty()
-                )
-
+                val owner = intent.getStringExtra(VpnRuntimeStateStore.EXTRA_OWNER)
+                if (owner == null || !VpnRuntimeStateStore.isRuntimeOwner(owner) || destroyed.get()) {
+                    FieldLog.event("xray_connect_ignored", "reason" to "stale")
+                    if (activeRuntimeToken == null) stopSelf(startId)
+                    return START_NOT_STICKY
+                }
+                if (activeRuntimeToken != null) {
+                    FieldLog.event("xray_connect_ignored", "reason" to "busy")
+                    return START_NOT_STICKY
+                }
+                activeRuntimeToken = owner
+                disconnectRequested.set(false)
+                FieldLog.event("xray_connect_requested")
                 serviceScope.launch {
-                    connectVpn(
-                        requestedDns = dns,
-                        runtimeConfig = runtimeConfig,
-                        profileId = profileId,
-                        profileName = profileName,
-                        protectEndpoints = intent.getBooleanExtra(EXTRA_ENDPOINT_PROTECTION, false),
-                        dataPlane = dataPlaneRequest,
-                        privateSessionPolicy = privateSessionPolicy
-                    )
+                    if (disconnectRequested.get() || !VpnRuntimeStateStore.isRuntimeOwner(owner)) return@launch
+                    try {
+                        val request = (VpnRuntimeStateStore.consume(owner) as PendingTunnel.Xray).request
+                        connectVpn(
+                            runtimeToken = owner,
+                            requestedDns = request.dnsServers,
+                            runtimeConfig = request.runtimeConfig,
+                            profileId = request.profileId,
+                            profileName = request.profileName,
+                            protectEndpoints = request.endpointProtectionEnabled,
+                            dataPlane = request.dataPlane,
+                            privateSessionPolicy = PrivateSessionPolicy(request.privateSessionEnabled, request.trustedPackages)
+                        )
+                    } catch (error: Throwable) {
+                        if (!disconnectRequested.get()) failWithError(
+                            AppErrors.xrayRuntimeStartFailed(error.javaClass.simpleName), owner,
+                            stage = "service_setup", error = error
+                        )
+                    }
                 }
             }
 
             ACTION_DISCONNECT -> {
+                val owner = intent.getStringExtra(VpnRuntimeStateStore.EXTRA_OWNER)
+                if (owner == null || !VpnRuntimeStateStore.isRuntimeOwner(owner) || owner != activeRuntimeToken) {
+                    FieldLog.event("xray_disconnect_ignored", "reason" to "stale")
+                    if (activeRuntimeToken == null) stopSelf(startId)
+                    return START_NOT_STICKY
+                }
+                disconnectRequested.set(true)
+                FieldLog.event("xray_disconnect_requested")
                 serviceScope.launch {
-                    disconnectVpn()
+                    if (owner == activeRuntimeToken) disconnectVpn()
                 }
             }
 
@@ -142,44 +157,49 @@ class PrivateVpnService : VpnService() {
     override fun onBind(intent: Intent?): IBinder? = super.onBind(intent)
 
     override fun onRevoke() {
-        val runtimeToken = activeRuntimeToken
-        appendRuntimeLog("VPN permission revoked by Android")
-        cleanupResources()
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        runtimeToken?.let {
-            VpnRuntimeStateStore.finishRuntimeForOwner(it, VpnConnectionStatus.NO_PERMISSION)
-        }
-        activeRuntimeToken = null
-        VpnQuickSettingsTileService.requestTileStateRefresh(this)
+        revoked.set(true)
+        disconnectRequested.set(true)
+        FieldLog.event("xray_permission_revoked")
         stopSelf()
         super.onRevoke()
     }
 
     override fun onDestroy() {
-        val runtimeToken = activeRuntimeToken
+        destroyed.set(true)
+        disconnectRequested.set(true)
         serviceRunning.set(false)
-        cleanupResources()
-        serviceScope.cancel()
-        updateReadyOrNoPermission(runtimeToken)
-        activeRuntimeToken = null
+        FieldLog.event("xray_service_destroyed", "revoked" to revoked.get(), "owned" to (activeRuntimeToken != null))
         protectionObserver?.cancel()
         protectionScope.cancel()
-        protectionDatabase?.close()
-        protectionDatabase = null
+        // A service bind may still need Android's main looper to deliver its
+        // connection. Drain on the same IO lane as connect, never on that looper.
+        serviceScope.launch {
+            val owner = activeRuntimeToken
+            try {
+                cleanupResources()
+            } finally {
+                if (owner != null && revoked.get()) {
+                    VpnRuntimeStateStore.finishRuntimeForOwner(owner, VpnConnectionStatus.NO_PERMISSION)
+                } else updateReadyOrNoPermission(owner)
+                activeRuntimeToken = null
+                serviceScope.cancel()
+            }
+        }
         super.onDestroy()
     }
 
     private suspend fun connectVpn(
+        runtimeToken: String,
         requestedDns: List<String>,
         runtimeConfig: String,
         profileId: String,
         profileName: String?,
         protectEndpoints: Boolean,
-        dataPlane: DataPlaneRequest,
+        dataPlane: TunnelDataPlaneOptions,
         privateSessionPolicy: PrivateSessionPolicy
     ) {
         // Resolve accepted policy before any diagnostic payload can be captured, including tile starts.
-        val protectionDb = protectionDatabase ?: PrivateVpnDatabase.build(applicationContext).also { protectionDatabase = it }
+        val protectionDb = protectionDatabase
         val acceptedSource = runCatching {
             val savedProfile = protectionDb.profileDao().findById(profileId)?.toDomain()
             val parent = savedProfile?.parentSubscriptionId
@@ -188,6 +208,10 @@ class PrivateVpnService : VpnService() {
                 SubscriptionPresentation.apply(it, listOfNotNull(source)).userFacingName
             })
         }
+        acceptedSource.exceptionOrNull()?.let { if (it is CancellationException) throw it }
+        currentCoroutineContext().ensureActive()
+        if (disconnectRequested.get() || runtimeToken != activeRuntimeToken ||
+            !VpnRuntimeStateStore.isRuntimeOwner(runtimeToken)) return
         val acceptedPolicy = acceptedSource.getOrNull()?.second
         endpointProtectionEnabled = if (acceptedSource.isFailure) true else acceptedPolicy?.`protected` ?: protectEndpoints
         if (runtimeConfig.isBlank()) {
@@ -195,7 +219,8 @@ class PrivateVpnService : VpnService() {
                 AppErrors.genericUiStateError(
                     userMessage = "Получен пустой runtime конфиг для запуска VPN.",
                     technicalReason = "runtimeConfig is blank for profile '$profileId'"
-                )
+                ),
+                stage = "empty_config"
             )
             return
         }
@@ -209,7 +234,8 @@ class PrivateVpnService : VpnService() {
                 AppErrors.genericUiStateError(
                     userMessage = "Получены некорректные параметры data plane SOCKS.",
                     technicalReason = "invalid socks parameters for profile '$profileId'"
-                )
+                ),
+                stage = "invalid_proxy"
             )
             return
         }
@@ -231,9 +257,6 @@ class PrivateVpnService : VpnService() {
             connectInProgress = true
         }
 
-        val runtimeToken = UUID.randomUUID().toString()
-        activeRuntimeToken = runtimeToken
-        VpnRuntimeStateStore.claimRuntimeOwner(runtimeToken)
 
         handlingFailure = false
         clearRuntimeLog()
@@ -246,6 +269,12 @@ class PrivateVpnService : VpnService() {
         startForeground(NOTIFICATION_ID, buildNotification())
 
         val dnsServers = requestedDns.ifEmpty { DefaultDnsProvider.defaultServers }
+        val startedAt = System.nanoTime()
+        var stage = "binary"
+        FieldLog.event(
+            "xray_start", "private_session" to privateSessionPolicy.enabled,
+            "dns_count" to dnsServers.size, "default_dns" to requestedDns.isEmpty()
+        )
 
         try {
             runCatching {
@@ -262,29 +291,42 @@ class PrivateVpnService : VpnService() {
                         "geosite=${preparedBinary.geoSiteFile?.absolutePath ?: "<missing>"}"
                 )
 
-                appendRuntimeConfig(runtimeConfig)
+                if (disconnectRequested.get() || !VpnRuntimeStateStore.isRuntimeOwner(runtimeToken)) return
+                stage = "config_write"
                 val configFile = writeRuntimeConfig(
                     runtimeConfig = runtimeConfig,
                     runtimeDir = preparedBinary.runtimeDir
                 )
 
-                startBackendProcess(
-                    executable = preparedBinary.executable,
-                    configFile = configFile,
-                    workingDirectory = preparedBinary.runtimeDir,
-                    runtimeToken = runtimeToken
-                )
+                try {
+                    stage = "engine_launch"
+                    startBackendProcess(
+                        executable = preparedBinary.executable,
+                        configFile = configFile,
+                        workingDirectory = preparedBinary.runtimeDir,
+                        runtimeToken = runtimeToken
+                    )
+                } finally {
+                    // Xray reads its runtime config once. Do not retain local SOCKS credentials.
+                    configFile.delete()
+                }
 
+                if (disconnectRequested.get()) return
+                stage = "ownership"
+                check(VpnRuntimeStateStore.isRuntimeOwner(runtimeToken)) { "VPN start superseded" }
+                stage = "guard"
                 val packetPolicy = SplitTunnelGuardFactory.create(
                     this@PrivateVpnService, privateSessionPolicy.enabled,
                     privateSessionPolicy.trustedPackages, dnsServers
                 )
 
+                stage = "tun"
                 val tun = establishTunInterface(
                     requestedDns = dnsServers,
                     privateSessionPolicy = privateSessionPolicy
                 )
 
+                stage = "dataplane"
                 VpnRuntimeStateStore.setInternalDataPlanePort(dataPlane.socksPort)
                 dataPlaneManager.start(
                     socksHost = dataPlane.socksHost,
@@ -296,29 +338,29 @@ class PrivateVpnService : VpnService() {
                     packetPolicy = packetPolicy,
                     onFailure = { error ->
                         serviceScope.launch {
-                            failWithError(
+                            if (!disconnectRequested.get()) failWithError(
                                 AppErrors.xrayRuntimeStartFailed(
                                     technicalReason = error.message ?: "Защита входящего трафика остановлена"
                                 ),
-                                runtimeToken
+                                runtimeToken, stage = "dataplane_runtime", error = error
                             )
                         }
                     }
                 ).getOrThrow()
 
+                if (disconnectRequested.get()) return
+                stage = "connected_state"
                 if (!VpnRuntimeStateStore.isRuntimeOwner(runtimeToken)) {
                     throw IllegalStateException("VPN runtime operation was superseded before connect completed")
                 }
                 VpnRuntimeStateStore.startTrafficSamplingForOwner(runtimeToken, applicationInfo.uid)
                 VpnRuntimeStateStore.setStatusForOwner(runtimeToken, VpnConnectionStatus.CONNECTED)
                 updateForegroundNotification()
+                FieldLog.event("xray_connected", "elapsed_ms" to (System.nanoTime() - startedAt) / 1_000_000L)
             }.onFailure { error ->
-                failWithError(
-                    AppErrors.xrayRuntimeStartFailed(
-                        technicalReason = error.message
-                            ?: "Не удалось запустить backend/data plane для профиля '$profileId'"
-                    ),
-                    runtimeToken
+                if (!disconnectRequested.get()) failWithError(
+                    AppErrors.xrayRuntimeStartFailed(error.javaClass.simpleName),
+                    runtimeToken, stage = stage, error = error
                 )
             }
         } finally {
@@ -330,6 +372,7 @@ class PrivateVpnService : VpnService() {
 
     private fun disconnectVpn() {
         val runtimeToken = activeRuntimeToken
+        val startedAt = System.nanoTime()
         runCatching {
             cleanupResources()
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -337,10 +380,12 @@ class PrivateVpnService : VpnService() {
             updateReadyOrNoPermission(runtimeToken)
             activeRuntimeToken = null
             VpnQuickSettingsTileService.requestTileStateRefresh(this)
+            FieldLog.event("xray_disconnected", "elapsed_ms" to (System.nanoTime() - startedAt) / 1_000_000L)
         }.onFailure { error ->
             val appError = AppErrors.xrayRuntimeStopFailed(
                 technicalReason = error.message ?: "Ошибка при отключении VPN"
             )
+            FieldLog.failure("xray_stop_failed", error, "code" to appError.code.code)
             VpnRuntimeStateStore.setError(appError.toUiMessage())
             if (endpointProtectionEnabled) Log.w(TAG, "[${appError.code.code}] Ошибка остановки защищённого профиля")
             else Log.w(TAG, appError.toLogMessage(), error)
@@ -372,9 +417,11 @@ class PrivateVpnService : VpnService() {
         requestedDns: List<String>,
         privateSessionPolicy: PrivateSessionPolicy
     ) {
+        var rejectedDns = 0
         requestedDns.forEach { dns ->
-            runCatching { builder.addDnsServer(dns) }
+            runCatching { builder.addDnsServer(dns) }.onFailure { rejectedDns++ }
         }
+        if (rejectedDns != 0) FieldLog.event("xray_dns_rejected", "count" to rejectedDns)
 
         if (privateSessionPolicy.enabled) {
             val allowedPackages = privateSessionPolicy.trustedPackages
@@ -394,6 +441,7 @@ class PrivateVpnService : VpnService() {
                 }
             }
 
+            FieldLog.event("xray_private_routes", "requested" to allowedPackages.size, "applied" to appliedPackages.size)
             if (appliedPackages.isEmpty()) {
                 throw IllegalStateException(
                     "Приватная сессия включена, но нет валидных доверенных приложений для addAllowedApplication"
@@ -415,6 +463,7 @@ class PrivateVpnService : VpnService() {
                 "Full tunnel: пакет $packageName исключён из VPN как loop-guard для backend/data plane"
             )
         }.onFailure { error ->
+            FieldLog.failure("xray_loop_guard_failed", error)
             val reason = if (error is PackageManager.NameNotFoundException) {
                 "пакет не найден"
             } else {
@@ -451,13 +500,21 @@ class PrivateVpnService : VpnService() {
         backendExitWatcher = null
 
         backendProcess?.let { process ->
+            val startedAt = System.nanoTime()
+            var forced = false
             if (process.isAlive) {
                 process.destroy()
                 if (!process.waitFor(900, TimeUnit.MILLISECONDS)) {
+                    forced = true
                     process.destroyForcibly()
                     process.waitFor(600, TimeUnit.MILLISECONDS)
                 }
             }
+            FieldLog.event(
+                "xray_engine_stopped", "forced" to forced,
+                "exit_code" to runCatching { process.exitValue() }.getOrNull(),
+                "elapsed_ms" to (System.nanoTime() - startedAt) / 1_000_000L
+            )
         }
         backendProcess = null
     }
@@ -476,7 +533,7 @@ class PrivateVpnService : VpnService() {
         stopBackendProcess()
         runCatching {
             tunInterface?.close()
-        }
+        }.onFailure { FieldLog.failure("xray_tun_close_failed", it) }
         tunInterface = null
         if (runtimeToken != null && ownsRuntime) {
             VpnRuntimeStateStore.stopTrafficSamplingForOwner(runtimeToken)
@@ -512,13 +569,13 @@ class PrivateVpnService : VpnService() {
         backendExitWatcher = Thread {
             runCatching {
                 val exitCode = process.waitFor()
-                if (process != backendProcess) return@runCatching
-                if (VpnRuntimeStateStore.isRuntimeOwner(runtimeToken)) {
+                serviceScope.launch {
+                    if (process != backendProcess || disconnectRequested.get()) return@launch
                     failWithError(
                         AppErrors.xrayRuntimeStartFailed(
                             technicalReason = "Xray backend неожиданно завершился с кодом $exitCode"
                         ),
-                        runtimeToken
+                        runtimeToken, stage = "engine_exit", exitCode = exitCode
                     )
                 }
             }
@@ -531,7 +588,7 @@ class PrivateVpnService : VpnService() {
 
     private fun observeEndpointProtection(parent: String?, profileId: String, runtimeToken: String) {
         protectionObserver?.cancel()
-        val database = protectionDatabase ?: PrivateVpnDatabase.build(applicationContext).also { protectionDatabase = it }
+        val database = protectionDatabase
         protectionObserver = protectionScope.launch {
             // A running tunnel keeps its subscription identity even when refresh replaces child IDs.
             database.subscriptionSourceDao().observeAll().collect { sources ->
@@ -568,54 +625,34 @@ class PrivateVpnService : VpnService() {
         }
     }
 
-    private fun appendRuntimeConfig(runtimeConfig: String) {
-        appendRuntimeLog("Финальный runtime config передан в backend. Размер=${runtimeConfig.length} символов")
-        val chunks = runtimeConfig.chunked(RUNTIME_CONFIG_LOG_CHUNK_SIZE)
-        chunks.forEachIndexed { index, chunk ->
-            appendRuntimeLog("runtime-config[${index + 1}/${chunks.size}]: $chunk")
-        }
-    }
-
-    private fun failWithError(appError: AppError, runtimeToken: String? = activeRuntimeToken) {
+    private fun failWithError(
+        appError: AppError,
+        runtimeToken: String? = activeRuntimeToken,
+        stage: String,
+        error: Throwable? = null,
+        exitCode: Int? = null
+    ) {
         if (runtimeToken != null &&
             (runtimeToken != activeRuntimeToken || !VpnRuntimeStateStore.isRuntimeOwner(runtimeToken))) return
         if (handlingFailure) return
         handlingFailure = true
-
-        val details = synchronized(runtimeLogTail) {
-            runtimeLogTail
-                .filterNot { line ->
-                    line.startsWith("runtime-config[") ||
-                        line.startsWith("Финальный runtime config передан в backend.")
-                }
-                .joinToString(" | ")
-                .ifBlank { runtimeLogTail.joinToString(" | ") }
+        if (error != null) {
+            FieldLog.failure("xray_failure", error, "code" to appError.code.code, "stage" to stage)
+        } else {
+            FieldLog.event("xray_failure", "code" to appError.code.code, "stage" to stage, "exit_code" to exitCode)
         }
-        val technicalReason = buildString {
-            appError.technicalReason?.takeIf { it.isNotBlank() }?.let { append(it) }
-            if (details.isNotBlank()) {
-                if (isNotEmpty()) append(" | ")
-                val trimmedTail = if (details.length <= MAX_RUNTIME_TAIL_IN_ERROR) {
-                    details
-                } else {
-                    details.takeLast(MAX_RUNTIME_TAIL_IN_ERROR)
-                }
-                append("runtime_tail=").append(trimmedTail)
-            }
-        }.ifBlank { appError.technicalReason }
-        val enrichedError = appError.copy(technicalReason = if (endpointProtectionEnabled) "Защищённый профиль: технические адреса скрыты" else technicalReason)
-        Log.w(TAG, enrichedError.toLogMessage())
-        logErrorTechnicalChunks(enrichedError)
-        appendRuntimeLog("ERROR ${enrichedError.toLogMessage()}")
+
+        Log.w(TAG, "[${appError.code.code}] Xray startup or runtime failure")
+        clearRuntimeLog()
 
         cleanupResources()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
         val errorApplied = runtimeToken?.let {
-            VpnRuntimeStateStore.finishRuntimeErrorForOwner(it, enrichedError.toUiMessage())
+            VpnRuntimeStateStore.finishRuntimeErrorForOwner(it, appError.toUiMessage())
         } ?: false
         if (runtimeToken == null) {
-            VpnRuntimeStateStore.setError(enrichedError.toUiMessage())
+            VpnRuntimeStateStore.setError(appError.toUiMessage())
         } else if (!errorApplied) {
             Log.i(TAG, "Ignoring stale runtime error from superseded owner")
         }
@@ -647,6 +684,8 @@ class PrivateVpnService : VpnService() {
         )
         val disconnectIntent = Intent(this, PrivateVpnService::class.java).apply {
             action = ACTION_DISCONNECT
+            putExtra(VpnRuntimeStateStore.EXTRA_OWNER, activeRuntimeToken)
+            data = android.net.Uri.parse("nora-internal://disconnect/$activeRuntimeToken")
         }
         val disconnectPendingIntent = PendingIntent.getService(
             this,
@@ -714,17 +753,7 @@ class PrivateVpnService : VpnService() {
         const val FOREGROUND_NOTIFICATION_ID: Int = 101
         const val ACTION_CONNECT: String = "com.privatevpn.app.vpn.ACTION_CONNECT"
         const val ACTION_DISCONNECT: String = "com.privatevpn.app.vpn.ACTION_DISCONNECT"
-        const val EXTRA_DNS_SERVERS: String = "extra_dns_servers"
-        const val EXTRA_RUNTIME_CONFIG: String = "extra_runtime_config"
-        const val EXTRA_PROFILE_ID: String = "extra_profile_id"
         const val EXTRA_PROFILE_NAME: String = "extra_profile_name"
-        const val EXTRA_PRIVATE_SESSION_ENABLED: String = "extra_private_session_enabled"
-        const val EXTRA_PRIVATE_SESSION_TRUSTED_PACKAGES: String = "extra_private_session_trusted_packages"
-        const val EXTRA_ENDPOINT_PROTECTION: String = "extra_endpoint_protection"
-        const val EXTRA_DATAPLANE_SOCKS_HOST: String = "extra_dataplane_socks_host"
-        const val EXTRA_DATAPLANE_SOCKS_PORT: String = "extra_dataplane_socks_port"
-        const val EXTRA_DATAPLANE_SOCKS_USERNAME: String = "extra_dataplane_socks_username"
-        const val EXTRA_DATAPLANE_SOCKS_PASSWORD: String = "extra_dataplane_socks_password"
         const val ACTION_UPDATE_NOTIFICATION_PROFILE: String =
             "com.privatevpn.app.vpn.ACTION_UPDATE_NOTIFICATION_PROFILE"
 
@@ -737,20 +766,6 @@ class PrivateVpnService : VpnService() {
         private const val DEFAULT_ROUTE_PREFIX: Int = 0
         private const val MAX_LOG_LINES: Int = 80
         private const val MAX_LOG_CHARS: Int = 3000
-        private const val RUNTIME_CONFIG_LOG_CHUNK_SIZE: Int = 1500
-        private const val MAX_RUNTIME_TAIL_IN_ERROR: Int = 1800
-        private const val ERROR_LOG_CHUNK_SIZE: Int = 900
         private val serviceRunning = AtomicBoolean(false)
-    }
-
-    private fun logErrorTechnicalChunks(appError: AppError) {
-        val tech = appError.technicalReason?.trim().orEmpty()
-        if (tech.isBlank()) return
-        if (tech.length <= ERROR_LOG_CHUNK_SIZE) return
-
-        val chunks = tech.chunked(ERROR_LOG_CHUNK_SIZE)
-        chunks.forEachIndexed { index, chunk ->
-            Log.w(TAG, "[${appError.code.code}] tech[$index/${chunks.size}] $chunk")
-        }
     }
 }

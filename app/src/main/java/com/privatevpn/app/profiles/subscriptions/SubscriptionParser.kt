@@ -74,7 +74,7 @@ class SubscriptionParser(
     private fun extractEntries(decoded: String): ExtractedEntries {
         val trimmed = decoded.removePrefix(BOM).trim()
         if (trimmed.isBlank()) return ExtractedEntries(emptyList(), 0, 0)
-        if (HappRoutingCompat.isRoutingLink(trimmed)) {
+        if (!trimmed.contains('\n') && HappRoutingCompat.isRoutingLink(trimmed)) {
             return ExtractedEntries(
                 entries = emptyList(),
                 rawLineCount = trimmed.lineSequence().count(),

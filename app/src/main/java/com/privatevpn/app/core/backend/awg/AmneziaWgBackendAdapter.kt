@@ -1,5 +1,6 @@
 package com.privatevpn.app.core.backend.awg
 
+import com.privatevpn.app.core.log.FieldLog
 import android.content.Context
 import android.net.VpnService
 import android.util.Log
@@ -16,7 +17,7 @@ import org.amnezia.awg.backend.GoBackend
 import org.amnezia.awg.backend.NoopTunnelActionHandler
 import org.amnezia.awg.backend.Tunnel
 import org.amnezia.awg.config.Config
-import java.util.UUID
+import com.privatevpn.app.profiles.model.ProfileType
 
 class AmneziaWgBackendAdapter(
     appContext: Context,
@@ -33,6 +34,7 @@ class AmneziaWgBackendAdapter(
     private var currentRuntimeToken: String? = null
     private var startInProgress = false
 
+    @Synchronized
     override fun start(
         profile: VpnProfile,
         dnsServers: List<String>,
@@ -40,6 +42,12 @@ class AmneziaWgBackendAdapter(
         privateSessionTrustedPackages: Set<String>,
         socksSettings: SocksSettings
     ): Result<BackendStartResult> {
+        var reserved: String? = null
+        val startedAt = System.nanoTime()
+        var stage = "reserve"
+        FieldLog.event(
+            "awg_start", "private_session" to privateSessionEnabled, "dns_count" to dnsServers.size
+        )
         return runCatching {
             check(profile.isConnectable) { "Запись недоступна для подключения" }
             synchronized(stateLock) {
@@ -50,14 +58,16 @@ class AmneziaWgBackendAdapter(
             }
 
             try {
-                val runtimeToken = UUID.randomUUID().toString()
+                val runtimeToken = VpnRuntimeStateStore.reserve(ProfileType.AMNEZIA_WG_20, ::stopOwned)
+                    ?: error("Другое подключение уже запущено")
+                reserved = runtimeToken
                 val tunnel = createTunnel(runtimeToken)
                 synchronized(stateLock) {
                     currentTunnel = tunnel
                     currentRuntimeToken = runtimeToken
                 }
-                VpnRuntimeStateStore.claimRuntimeOwner(runtimeToken)
                 VpnRuntimeStateStore.setStatusForOwner(runtimeToken, VpnConnectionStatus.CONNECTING)
+                stage = "config"
                 val runtime = runtimeConfigBuilder.build(
                     AmneziaWgRuntimeBuildInput(
                         sourceConfig = profile.sourceRaw,
@@ -66,11 +76,13 @@ class AmneziaWgBackendAdapter(
                         trustedPackages = privateSessionTrustedPackages
                     )
                 )
+                stage = "engine_up"
                 val appliedState = backend.setState(tunnel, Tunnel.State.UP, runtime.config)
                 if (appliedState != Tunnel.State.UP) {
                     throw IllegalStateException("AWG backend вернул состояние ${appliedState.name} вместо UP")
                 }
 
+                stage = "connected_state"
                 synchronized(stateLock) {
                     currentConfig = runtime.config
                 }
@@ -97,6 +109,10 @@ class AmneziaWgBackendAdapter(
                     notes += "В AWG-режиме пользовательский localhost SOCKS не используется backend-ом автоматически"
                 }
 
+                FieldLog.event(
+                    "awg_started", "version_available" to !runtimeVersion.isNullOrBlank(),
+                    "elapsed_ms" to (System.nanoTime() - startedAt) / 1_000_000L
+                )
                 BackendStartResult(
                     runtimeConfigPreview = runtime.runtimeConfigPreview,
                     notes = notes
@@ -107,16 +123,16 @@ class AmneziaWgBackendAdapter(
                 }
             }
         }.onFailure { error ->
+            if (reserved == null) {
+                FieldLog.failure("awg_start_rejected", error, "stage" to stage)
+                return@onFailure
+            }
+            FieldLog.failure("awg_start_failed", error, "stage" to stage, "code" to "AWG-101")
             val appError = AppErrors.awgRuntimeStartFailed(
                 technicalReason = error.message ?: "Не удалось запустить AmneziaWG backend"
             )
-            val runtimeToken = synchronized(stateLock) { currentRuntimeToken }
-            val applied = runtimeToken?.let {
-                VpnRuntimeStateStore.finishRuntimeErrorForOwner(it, appError.toUiMessage())
-            } ?: false
-            if (!applied && runtimeToken == null) {
-                VpnRuntimeStateStore.setError(appError.toUiMessage())
-            }
+            val owner = checkNotNull(reserved)
+            VpnRuntimeStateStore.finishRuntimeErrorForOwner(owner, appError.toUiMessage())
             synchronized(stateLock) {
                 currentConfig = null
                 currentTunnel = null
@@ -126,17 +142,23 @@ class AmneziaWgBackendAdapter(
         }
     }
 
-    override fun stop(): Result<Unit> {
+    override fun stop(): Result<Unit> = VpnRuntimeStateStore.stopActive(ProfileType.AMNEZIA_WG_20)
+
+    @Synchronized
+    private fun stopOwned(expectedToken: String): Result<Unit> {
+        val startedAt = System.nanoTime()
         return runCatching {
             val (tunnel, config, runtimeToken) = synchronized(stateLock) {
+                if (currentRuntimeToken != expectedToken) return@runCatching Unit
                 Triple(currentTunnel, currentConfig, currentRuntimeToken)
             }
+            FieldLog.event("awg_stop", "has_tunnel" to (tunnel != null), "has_config" to (config != null))
             if (tunnel != null && config != null) {
                 backend.setState(tunnel, Tunnel.State.DOWN, config)
             } else if (tunnel != null) {
                 runCatching {
                     backend.setState(tunnel, Tunnel.State.DOWN, null)
-                }
+                }.onFailure { FieldLog.failure("awg_partial_stop_failed", it) }
             }
 
             synchronized(stateLock) {
@@ -145,17 +167,17 @@ class AmneziaWgBackendAdapter(
                 currentRuntimeToken = null
                 startInProgress = false
             }
-            VpnRuntimeStateStore.setInternalDataPlanePort(null)
-            VpnRuntimeStateStore.setAppTrafficMode(AppTrafficMode.UNKNOWN)
             if (runtimeToken != null) {
                 markDisconnected(runtimeToken)
             }
             VpnQuickSettingsTileService.requestTileStateRefresh(context)
+            FieldLog.event("awg_stop_completed", "elapsed_ms" to (System.nanoTime() - startedAt) / 1_000_000L)
         }.onFailure { error ->
             val appError = AppErrors.awgRuntimeStopFailed(
                 technicalReason = error.message ?: "Не удалось остановить AmneziaWG backend"
             )
-            VpnRuntimeStateStore.setError(appError.toUiMessage())
+            FieldLog.failure("awg_stop_failed", error, "code" to appError.code.code)
+            if (VpnRuntimeStateStore.isRuntimeOwner(expectedToken)) VpnRuntimeStateStore.setError(appError.toUiMessage())
             Log.w(TAG, appError.toLogMessage(), error)
             VpnQuickSettingsTileService.requestTileStateRefresh(context)
         }
@@ -165,6 +187,7 @@ class AmneziaWgBackendAdapter(
         override fun getName(): String = "privatevpn-awg"
 
         override fun onStateChange(state: Tunnel.State) {
+            FieldLog.event("awg_engine_state", "state" to state, "owned" to VpnRuntimeStateStore.isRuntimeOwner(runtimeToken))
             when (state) {
                 Tunnel.State.UP -> markConnected(runtimeToken)
                 Tunnel.State.DOWN -> markDisconnected(runtimeToken)

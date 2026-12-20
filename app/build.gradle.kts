@@ -33,15 +33,16 @@ val noraSigningReady = listOf(
 android {
     namespace = "com.privatevpn.app"
     compileSdk = 36
+    testBuildType = if (providers.gradleProperty("krotDeviceChecks").orNull == "true") "release" else "debug"
 
     defaultConfig {
         applicationId = "com.privatevpn.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 15
-        versionName = "1.4.1"
+        versionCode = 19
+        versionName = "1.4.4"
 
-        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        testInstrumentationRunner = "com.privatevpn.app.JournalTestRunner"
     }
 
     signingConfigs {
@@ -81,6 +82,7 @@ android {
     }
 
     buildFeatures {
+        aidl = true
         compose = true
     }
 
@@ -107,9 +109,9 @@ tasks.configureEach {
 
 dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
-    implementation("androidx.camera:camera-camera2:1.3.4")
-    implementation("androidx.camera:camera-lifecycle:1.3.4")
-    implementation("androidx.camera:camera-view:1.3.4")
+    implementation("androidx.camera:camera-camera2:1.4.2")
+    implementation("androidx.camera:camera-lifecycle:1.4.2")
+    implementation("androidx.camera:camera-view:1.4.2")
     implementation("com.google.zxing:core:3.5.4")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.4")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.4")

@@ -97,7 +97,8 @@ class SubscriptionPayloadDecoder {
             .map { it.trim() }
             .any { line ->
                 val lowered = line.lowercase()
-                lowered.startsWith("vless://") ||
+                lowered.startsWith("nora1.") ||
+                    lowered.startsWith("vless://") ||
                     lowered.startsWith("vmess://") ||
                     lowered.startsWith("trojan://") ||
                     lowered.startsWith("ss://") ||

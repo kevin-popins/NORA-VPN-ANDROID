@@ -53,7 +53,16 @@ abstract class PrivateVpnDatabase : RoomDatabase() {
             }
         }
 
-        fun build(context: Context): PrivateVpnDatabase {
+        @Volatile private var instance: PrivateVpnDatabase? = null
+
+        // Room 2.6.1 can deadlock on concurrent first-open/close during rapid
+        // VPN cancellation. Keep one process-owned connection for all clients.
+        fun shared(context: Context): PrivateVpnDatabase = instance ?: synchronized(this) {
+            instance ?: build(context.applicationContext).also { instance = it }
+        }
+
+        // Separate handles are for instrumentation tests that own their lifecycle.
+        internal fun build(context: Context): PrivateVpnDatabase {
             return Room.databaseBuilder(
                 context.applicationContext,
                 PrivateVpnDatabase::class.java,

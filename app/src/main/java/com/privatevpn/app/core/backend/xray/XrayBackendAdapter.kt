@@ -42,7 +42,8 @@ class XrayBackendAdapter(
 
             tunnelLifecycle.connect(
                 TunnelConnectRequest(
-                    dnsServers = dnsServers,
+                    // Builder and the split-tunnel UID guard must receive the same numeric DNS set.
+                    dnsServers = XrayDnsPolicy.tunServers(dnsServers),
                     runtimeConfig = runtime.runtimeConfig,
                     profileId = profile.id,
                     profileName = profile.displayName,

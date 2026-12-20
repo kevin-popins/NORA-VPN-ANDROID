@@ -1,6 +1,12 @@
 package com.privatevpn.app.vpn.krot
 
 import android.os.ParcelFileDescriptor
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants
+import android.system.StructPollfd
+import com.privatevpn.app.vpn.dataplane.Tun2ProxyDataPlane
+import com.privatevpn.app.vpn.dataplane.createPacketEndpoints
 import com.privatevpn.app.vpn.dataplane.TunPacketPolicy
 import com.privatevpn.app.core.backend.krot.KrotConnectionSpec
 import com.privatevpn.app.core.backend.krot.KrotFrameType
@@ -13,21 +19,32 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import java.io.FileInputStream
-import java.io.FileOutputStream
 import java.io.IOException
 import java.net.InetSocketAddress
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.util.concurrent.Semaphore
+import com.privatevpn.app.core.backend.krot.KrotRouting
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
+import com.privatevpn.app.core.log.FieldLog
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
-class KrotTunnelSession(
+internal class KrotTunnelSession(
+    private val direct: Tun2ProxyDataPlane,
     private val spec: KrotConnectionSpec,
-    private val establishTunInterface: () -> ParcelFileDescriptor,
+    private val establishTunInterface: (Boolean) -> ParcelFileDescriptor,
+    private val verify: (() -> Boolean) -> Unit,
+    private val phase: (KrotPhase) -> Unit,
+    private val probePolicy: TunPacketPolicy?,
+    private val router: KrotPacketRouter?,
+    private val mtu: Int,
     private val protectSocket: (Socket) -> Boolean,
     private val isNetworkAvailable: () -> Boolean,
+    private val recovering: (Boolean) -> Unit,
+    private val linkGeneration: () -> Long,
     private val log: (String) -> Unit,
     private val onFailure: (Throwable) -> Unit,
     private val packetPolicy: TunPacketPolicy? = null
@@ -35,21 +52,9 @@ class KrotTunnelSession(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val stopped = AtomicBoolean(true)
     private val failureReported = AtomicBoolean(false)
-    private val tunReadPackets = AtomicLong(0)
-    private val tunReadBytes = AtomicLong(0)
-    private val krotUplinkPackets = AtomicLong(0)
-    private val krotUplinkBytes = AtomicLong(0)
-    private val krotDownlinkPackets = AtomicLong(0)
-    private val krotDownlinkBytes = AtomicLong(0)
-    private val tunWritePackets = AtomicLong(0)
-    private val tunWriteBytes = AtomicLong(0)
-    private val droppedIpv6Packets = AtomicLong(0)
-    private val resumeAttempts = AtomicLong(0)
-    private val resumeSuccesses = AtomicLong(0)
+    private val counters = router?.counters ?: KrotCounters()
     private val resumeLock = ReentrantLock()
-
-    @Volatile
-    private var lastError: String? = null
+    private val link = KrotLinkGate()
 
     @Volatile
     private var transport: KrotTransportSession? = null
@@ -60,17 +65,41 @@ class KrotTunnelSession(
     @Volatile
     private var tunInterface: ParcelFileDescriptor? = null
 
-    @Volatile
-    private var tunInput: FileInputStream? = null
+    @Volatile private var directSocket: ParcelFileDescriptor? = null
+    @Volatile private var pendingSocket: Socket? = null
+    private val cancelled = AtomicBoolean()
+    @Volatile private var verifying = true
+    @Volatile private var logicalSession = 0L
+    private val dnsLimit = Semaphore(16)
+    private val broadcast = spec.tunnel.broadcast()
+    private val lifecycle = Any()
+    private val outputLock = Any()
 
-    @Volatile
-    private var tunOutput: FileOutputStream? = null
+    fun cancelPending() {
+        cancelled.set(true)
+        link.signal()
+        runCatching { pendingSocket?.close() }
+    }
+
+    private fun attachTun(probe: Boolean) = synchronized(lifecycle) {
+        check(!stopped.get())
+        val previous = tunInterface
+        tunInterface = establishTunInterface(probe)
+        verifying = probe
+        previous?.close()
+    }
 
     fun start() {
         check(stopped.compareAndSet(true, false)) { "KRot session is already running" }
 
-        val openedTransport = openTransport(resumeTicket = null, requireResume = false)
-        transport = openedTransport
+        phase(KrotPhase.TRANSPORT)
+        val openedTransport = openInitialKrot(
+            cancelled::get, ::krotNowMs, { FieldLog.event("krot_tls_retry") }
+        ) { timeout -> openTransport(resumeTicket = null, attempt = 0, tlsTimeoutMs = timeout) }
+        synchronized(lifecycle) {
+            if (stopped.get() || cancelled.get()) { openedTransport.close(); error("KRot cancelled") }
+            transport = openedTransport
+        }
         resumeTicket = openedTransport.resumeTicket.takeIf { it.isNotBlank() }
         log("KRot session established")
         if (resumeTicket != null) {
@@ -81,85 +110,191 @@ class KrotTunnelSession(
                 "shape_padding_v1=${openedTransport.secureOptions.paddingEnabled}"
         )
 
-        val tun = establishTunInterface()
-        tunInterface = tun
-        tunInput = FileInputStream(tun.fileDescriptor)
-        tunOutput = FileOutputStream(tun.fileDescriptor)
+        phase(KrotPhase.PROBE_TUN)
+        attachTun(probe = true)
         startRelayLoops()
+        verify { stopped.get() }
+        check(counters.krotUplinkPackets.get() > 0 && counters.tunWritePackets.get() > 0) { "KRot bidirectional check failed" }
+        log("KRot DNS and HTTPS verified through the encrypted relay")
+        if (router != null) {
+            phase(KrotPhase.DIRECT)
+            val (socket, endpoint) = createPacketEndpoints()
+            synchronized(lifecycle) {
+                if (stopped.get()) {
+                    socket.close()
+                    endpoint.close()
+                    error("KRot cancelled")
+                }
+                directSocket = socket
+                endpoint.use { direct.startDirect(it.fd, mtu, ::reportFailure).getOrThrow() }
+            }
+        }
+        phase(KrotPhase.TUN)
+        attachTun(probe = false)
+        directSocket?.let(::startDirectReader)
         startCounterLogger()
     }
 
-    fun stop() {
-        if (!stopped.compareAndSet(false, true)) return
-
-        runCatching {
-            transport?.secureStream?.writeFrame(KrotFrameType.Close, ByteArray(0))
-        }
-        logCounters("KRot data-plane counters")
-        runCatching { tunInput?.close() }
-        runCatching { tunOutput?.close() }
-        runCatching { tunInterface?.close() }
-        runCatching { transport?.close() }
-        tunInput = null
-        tunOutput = null
-        tunInterface = null
-        transport = null
+    /** Retain the final descriptor without a reader after an unexpected loss.
+     * Android keeps its routes until an explicit disconnect, retry or revocation.
+     */
+    fun stop(holdRoutes: Boolean = false): ParcelFileDescriptor? {
+        if (!stopped.compareAndSet(false, true)) return null
         scope.cancel()
+        cancelPending()
+        val retained = synchronized(lifecycle) {
+            val tun = tunInterface
+            tunInterface = null
+            if (holdRoutes && !verifying) tun else {
+                runCatching { tun?.close() }
+                null
+            }
+        }
+        direct.stop()
+        runCatching { directSocket?.close() }
+        directSocket = null
+        val current = transport
+        transport = null
+        if (current != null) {
+            val closer = Thread({
+                runCatching { current.secureStream.writeFrame(KrotFrameType.Close, ByteArray(0)) }
+            }, "krot-close").apply { isDaemon = true; start() }
+            runCatching { closer.join(200) }
+            current.close()
+        }
+        logCounters(stop = true)
+        return retained
     }
 
-    private fun startRelayLoops() {
-        val input = checkNotNull(tunInput)
-        val output = checkNotNull(tunOutput)
+    private fun readPacket(fd: ParcelFileDescriptor, buffer: ByteArray): Int {
+        val poll = StructPollfd().apply {
+            this.fd = fd.fileDescriptor
+            events = OsConstants.POLLIN.toShort()
+        }
+        return try {
+            if (Os.poll(arrayOf(poll), 200) == 0) 0 else {
+                val n = Os.read(fd.fileDescriptor, buffer, 0, buffer.size)
+                if (n <= 0) throw IOException("Packet interface closed")
+                n
+            }
+        } catch (e: ErrnoException) {
+            if (e.errno == OsConstants.EAGAIN || e.errno == OsConstants.EINTR) 0 else throw e
+        }
+    }
 
+    private fun writePacket(fd: ParcelFileDescriptor, packet: ByteArray): Boolean {
+        return try {
+            Os.write(fd.fileDescriptor, packet, 0, packet.size) == packet.size
+        } catch (e: ErrnoException) {
+            if (e.errno == OsConstants.EAGAIN || e.errno == OsConstants.EINTR) false else throw e
+        }
+    }
+
+    private fun deliver(packet: ByteArray, path: KrotPacketRouter.Path) {
+        val output = tunInterface ?: return
+        if (!verifying && router?.restore(packet, path) == false) {
+            counters.routeDrop.incrementAndGet()
+            return
+        }
+        KrotPacketTrace.repairIpv4Checksums(packet)
+        synchronized(outputLock) {
+            if (stopped.get() || tunInterface !== output) return
+            try {
+                if (writePacket(output, packet)) {
+                    counters.tunWritePackets.incrementAndGet()
+                    counters.tunWriteBytes.addAndGet(packet.size.toLong())
+                    if (path == KrotPacketRouter.Path.DIRECT) {
+                        counters.directDown.incrementAndGet()
+                        counters.directDownBytes.addAndGet(packet.size.toLong())
+                    }
+                } else counters.writeDrop.incrementAndGet()
+            } catch (error: Throwable) {
+                if (tunInterface === output) throw error
+            }
+        }
+    }
+
+    private fun startDirectReader(fd: ParcelFileDescriptor) {
         scope.launch {
             val buffer = ByteArray(MAX_PACKET_SIZE)
             try {
                 while (isActive && !stopped.get()) {
-                    val len = input.read(buffer)
-                    if (len < 0) break
-                    if (len == 0) continue
-                    if (packetPolicy?.allowsPacket(buffer, len) == false) continue
+                    val length = readPacket(fd, buffer)
+                    if (length > 0) deliver(buffer.copyOf(length), KrotPacketRouter.Path.DIRECT)
+                }
+            } catch (error: Throwable) { reportFailure(error) }
+        }
+    }
+
+    private fun startRelayLoops() {
+        scope.launch {
+            val buffer = ByteArray(MAX_PACKET_SIZE)
+            try {
+                while (isActive && !stopped.get()) {
+                    val packetSession = logicalSession
+                    val input = tunInterface ?: break
+                    val len = try {
+                        readPacket(input, buffer)
+                    } catch (error: Throwable) {
+                        if (synchronized(lifecycle) { input !== tunInterface }) continue
+                        throw error
+                    }
+                    if (len == 0 || input !== tunInterface) continue
+                    val admission = if (verifying) probePolicy else packetPolicy
+                    if (admission?.allowsPacket(buffer, len) == false) {
+                        counters.guardDrop.incrementAndGet()
+                        continue
+                    }
                     val packet = buffer.copyOf(len)
-                    val readCount = tunReadPackets.incrementAndGet()
-                    tunReadBytes.addAndGet(packet.size.toLong())
-                    if (readCount == 1L) {
-                        log("KRot first packet read from TUN: ${packet.size}b ${KrotPacketTrace.describe(packet)}")
+                    counters.tunReadPackets.incrementAndGet()
+                    counters.tunReadBytes.addAndGet(packet.size.toLong())
+                    if (!KrotPacketTrace.isRoutableDestination(packet, broadcast)) {
+                        if (KrotPacketTrace.version(packet) == 6) counters.droppedIpv6Packets.incrementAndGet()
+                        else counters.routeDrop.incrementAndGet()
+                        continue
                     }
-
-                    when (KrotPacketTrace.version(packet)) {
-                        4 -> Unit
-                        6 -> {
-                            val count = droppedIpv6Packets.incrementAndGet()
-                            if (KrotPacketTrace.shouldLog(count)) {
-                                log("KRot drop IPv6 tun->krot #$count ${packet.size}b ${KrotPacketTrace.describe(packet)}")
+                    val path = if (verifying || router == null) {
+                        counters.countDnsPacket(packet, (packet[0].toInt() and 15) * 4)
+                        KrotPacketRouter.Path.KROT
+                    } else router.route(packet)
+                    if (path == KrotPacketRouter.Path.DROP) {
+                        counters.routeDrop.incrementAndGet()
+                        continue
+                    }
+                    if (path == KrotPacketRouter.Path.LOCAL_DNS) {
+                        if (!dnsLimit.tryAcquire()) {
+                            counters.dnsBusy.incrementAndGet()
+                            continue
+                        }
+                        scope.launch {
+                            try {
+                                val answer = checkNotNull(router).resolveDirect(packet) { host ->
+                                    InetAddress.getAllByName(host).filterIsInstance<Inet4Address>()
+                                        .map { KrotRouting.parseV4(checkNotNull(it.hostAddress)) }
+                                }
+                                if (answer != null) {
+                                    counters.localDns.incrementAndGet()
+                                    deliver(answer, KrotPacketRouter.Path.LOCAL_DNS)
+                                }
+                            } catch (error: Throwable) {
+                                reportFailure(error)
+                            } finally {
+                                dnsLimit.release()
                             }
-                            continue
-                        }
-
-                        else -> {
-                            lastError = "Dropped non-IP TUN packet"
-                            log("KRot drop non-IP tun->krot ${packet.size}b ${KrotPacketTrace.describe(packet)}")
-                            continue
-                        }
-                    }
-
-                    if (!KrotPacketTrace.isRoutableDestination(packet)) {
-                        if (KrotPacketTrace.shouldLog(readCount)) {
-                            log("KRot drop non-routable IPv4 tun->krot ${packet.size}b ${KrotPacketTrace.describe(packet)}")
                         }
                         continue
                     }
-
                     KrotPacketTrace.repairIpv4Checksums(packet)
-                    val count = krotUplinkPackets.incrementAndGet()
-                    krotUplinkBytes.addAndGet(packet.size.toLong())
-                    if (count == 1L) {
-                        log("KRot first packet sent to KRot: ${packet.size}b ${KrotPacketTrace.describe(packet)}")
+                    if (path == KrotPacketRouter.Path.DIRECT) {
+                        if (writePacket(checkNotNull(directSocket), packet)) {
+                            counters.directUp.incrementAndGet()
+                            counters.directUpBytes.addAndGet(packet.size.toLong())
+                        } else counters.writeDrop.incrementAndGet()
+                        continue
                     }
-                    if (KrotPacketTrace.shouldLog(count)) {
-                        log("KRot tun->krot #$count ${packet.size}b ${KrotPacketTrace.describe(packet)}")
-                    }
-                    writeFrameWithResume(KrotFrameType.Packet, packet)
+                    counters.krotUplinkPackets.incrementAndGet()
+                    counters.krotUplinkBytes.addAndGet(packet.size.toLong())
+                    writeFrameWithResume(KrotFrameType.Packet, packet, packetSession)
                 }
             } catch (error: Throwable) {
                 reportFailure(error)
@@ -169,40 +304,29 @@ class KrotTunnelSession(
         scope.launch {
             try {
                 while (isActive && !stopped.get()) {
-                    val activeTransport = transport
-                        ?: throw IOException("KRot transport is unavailable")
+                    val activeTransport = currentTransport()
                     val frame = try {
                         activeTransport.secureStream.readFrame()
                     } catch (error: Throwable) {
                         if (stopped.get()) throw error
-                        log("KRot downlink transport lost: ${error.message ?: error::class.java.simpleName}")
-                        if (resumeTransport(activeTransport)) continue
+                        if (resumeTransport(activeTransport, error, downlink = true)) continue
                         throw error
                     }
                     when (frame.type) {
                         KrotFrameType.Packet -> {
                             val packet = frame.payload
-                            val downlinkCount = krotDownlinkPackets.incrementAndGet()
-                            krotDownlinkBytes.addAndGet(packet.size.toLong())
-                            if (downlinkCount == 1L) {
-                                log("KRot first packet received from KRot: ${packet.size}b ${KrotPacketTrace.describe(packet)}")
-                            }
-                            if (KrotPacketTrace.shouldLog(downlinkCount)) {
-                                log("KRot krot->tun #$downlinkCount ${packet.size}b ${KrotPacketTrace.describe(packet)}")
-                            }
-                            KrotPacketTrace.repairIpv4Checksums(packet)
-                            output.write(packet)
-                            output.flush()
-                            val tunWriteCount = tunWritePackets.incrementAndGet()
-                            tunWriteBytes.addAndGet(packet.size.toLong())
-                            if (tunWriteCount == 1L) {
-                                log("KRot first packet written to TUN: ${packet.size}b ${KrotPacketTrace.describe(packet)}")
-                            }
+                            counters.krotDownlinkPackets.incrementAndGet()
+                            counters.krotDownlinkBytes.addAndGet(packet.size.toLong())
+                            deliver(packet, KrotPacketRouter.Path.KROT)
                         }
 
                         KrotFrameType.Ping -> writeFrameWithResume(KrotFrameType.Pong, ByteArray(0))
                         KrotFrameType.Pong -> Unit
                         KrotFrameType.Close -> {
+                            if (!stopped.get() && !cancelled.get()) {
+                                counters.losses.incrementAndGet()
+                                FieldLog.event("krot_server_close")
+                            }
                             reportFailure(IllegalStateException("KRot server closed the relay session"))
                             break
                         }
@@ -219,195 +343,234 @@ class KrotTunnelSession(
         }
     }
 
-    private fun writeFrameWithResume(type: KrotFrameType, payload: ByteArray) {
-        val activeTransport = transport ?: throw IOException("KRot transport is unavailable")
+    private fun currentTransport(): KrotTransportSession = transport ?: resumeLock.withLock {
+        transport ?: throw IOException("KRot transport is unavailable")
+    }
+
+    private fun writeFrameWithResume(type: KrotFrameType, payload: ByteArray, packetSession: Long = logicalSession) {
+        val activeTransport = currentTransport()
+        if (packetSession != logicalSession) {
+            counters.writeDrop.incrementAndGet()
+            return
+        }
         try {
             activeTransport.secureStream.writeFrame(type, payload)
         } catch (error: Throwable) {
             if (stopped.get()) throw error
-            log("KRot uplink transport lost: ${error.message ?: error::class.java.simpleName}")
-            if (!resumeTransport(activeTransport)) throw error
+            if (!resumeTransport(activeTransport, error, downlink = false)) throw error
             val resumedTransport = transport ?: throw IOException("KRot resume did not attach a transport")
-            resumedTransport.secureStream.writeFrame(type, payload)
+            // Never replay an old datagram into a different logical session.
+            if (packetSession == logicalSession && resumedTransport.resumeAccepted) {
+                resumedTransport.secureStream.writeFrame(type, payload)
+            } else counters.writeDrop.incrementAndGet()
         }
     }
 
-    private fun resumeTransport(failedTransport: KrotTransportSession): Boolean = resumeLock.withLock {
-        if (stopped.get()) return false
+    fun networkChanged(online: Boolean) {
+        link.signal()
+        if (online || verifying || cancelled.get()) return
+        val old = transport ?: return
+        // Wake a read with no socket timeout if the last physical route vanished.
+        // Leave the TUN and its rules alone. A quick Wi-Fi handover gets a grace period.
+        scope.launch {
+            delay(350)
+            if (!stopped.get() && !cancelled.get() && old === transport && !isNetworkAvailable()) {
+                try {
+                    // Start recovery before closing the old channel. A local close
+                    // may surface as an SSLException on the blocked reader.
+                    val lost = java.net.SocketException("Physical network lost")
+                    if (!resumeTransport(old, lost, downlink = true) && !cancelled.get()) reportFailure(lost)
+                } catch (e: Exception) {
+                    if (!cancelled.get()) reportFailure(e)
+                }
+            }
+        }
+    }
+
+    private fun resumeTransport(
+        failedTransport: KrotTransportSession,
+        cause: Throwable,
+        downlink: Boolean
+    ): Boolean = resumeLock.withLock {
+        if (stopped.get() || cancelled.get()) return false
         if (transport !== failedTransport) return transport != null
-
+        // Never reinterpret protocol validation, authentication or revocation
+        // failures as a dropped network. Admission has its own bounded checks.
+        if (verifying || !isLinkError(cause)) return false
+        val started = krotNowMs()
         val ticket = resumeTicket
-        if (ticket.isNullOrBlank()) {
-            lastError = "KRot server did not issue a session_resume_v1 ticket"
-            log("KRot resume unavailable: no session_resume_v1 ticket")
-            return false
-        }
-
+        counters.losses.incrementAndGet()
+        FieldLog.failure("krot_transport_loss", cause, "downlink" to downlink,
+            "can_resume" to !ticket.isNullOrBlank(), "network" to isNetworkAvailable())
         transport = null
-        runCatching { failedTransport.close() }
-        val deadline = System.currentTimeMillis() + RESUME_WINDOW_MS
-        var attempt = 0
-        var lastResumeError: Throwable? = null
-        var waitingForNetworkLogged = false
-
-        while (!stopped.get() && System.currentTimeMillis() < deadline) {
-            if (!isNetworkAvailable()) {
-                if (!waitingForNetworkLogged) {
-                    log("KRot transport lost; waiting for a usable Wi-Fi/mobile network")
-                    waitingForNetworkLogged = true
+        failedTransport.close()
+        recovering(true)
+        val policy = KrotRecovery(::krotNowMs, { stopped.get() || cancelled.get() },
+            isNetworkAvailable, link::waitFor)
+        var result = "error"
+        try {
+            val opened = policy.restore(ticket, linkGeneration) { validTicket, index ->
+                counters.resumeAttempts.incrementAndGet()
+                openTransport(validTicket, index)
+            } ?: run {
+                result = if (cancelled.get() || stopped.get()) "cancelled" else "expired"
+                return false
+            }
+            synchronized(lifecycle) {
+                if (stopped.get() || cancelled.get()) {
+                    opened.close()
+                    result = "cancelled"
+                    return false
                 }
-                sleepForRetry(attempt)
-                continue
+                // A server can successfully authenticate a new session even
+                // when it can no longer resume the old one. Keep that session.
+                resumeTicket = opened.resumeTicket.takeIf { it.isNotBlank() }
+                    ?: ticket?.takeIf { opened.resumeAccepted }
+                if (!opened.resumeAccepted) logicalSession++
+                transport = opened
             }
-
-            waitingForNetworkLogged = false
-            attempt += 1
-            resumeAttempts.incrementAndGet()
-            try {
-                val resumedTransport = openTransport(resumeTicket = ticket, requireResume = true)
-                transport = resumedTransport
-                resumeTicket = resumedTransport.resumeTicket.takeIf { it.isNotBlank() } ?: ticket
-                resumeSuccesses.incrementAndGet()
-                lastError = null
-                log("KRot session resumed after transport loss (attempt $attempt)")
-                return true
-            } catch (error: Throwable) {
-                lastResumeError = error
-                lastError = error.message ?: error::class.java.simpleName
-                log("KRot resume attempt $attempt failed: $lastError")
-                sleepForRetry(attempt)
-            }
+            result = if (opened.resumeAccepted) "ok" else "fresh"
+            if (opened.resumeAccepted) counters.resumeSuccesses.incrementAndGet()
+            recovering(false)
+            true
+        } finally {
+            FieldLog.event("krot_resume", "result" to result, "attempts" to policy.attempts,
+                "waited_network" to policy.waitedForNetwork, "duration_ms" to (krotNowMs() - started))
         }
-
-        lastError = "KRot resume window expired" +
-            (lastResumeError?.message?.let { ": $it" } ?: "")
-        log(lastError ?: "KRot resume window expired")
-        false
     }
 
-    private fun openTransport(resumeTicket: String?, requireResume: Boolean): KrotTransportSession {
-        val rawSocket = Socket()
+    private fun openTransport(resumeTicket: String?, attempt: Int, tlsTimeoutMs: Int = 15_000): KrotTransportSession {
+        val trace = KrotTransportTrace(attempt)
+        var tlsStarted = false
+        var tlsComplete = false
         try {
-            rawSocket.bind(null)
-            if (!protectSocket(rawSocket)) {
-                log("KRot socket protect() returned false before connect; continuing with app-level VPN exclusion")
-            } else {
-                log("KRot socket protected before connect")
-            }
-            rawSocket.tcpNoDelay = true
-            rawSocket.connect(InetSocketAddress(spec.server.host, spec.server.port), CONNECT_TIMEOUT_MS)
-            log(
-                if (requireResume) {
-                    "KRot reconnecting TLS cover channel: ${spec.server.host}:${spec.server.port}"
-                } else {
-                    "KRot TCP cover channel established: ${spec.server.host}:${spec.server.port}"
-                }
+            val rawSocket = KrotTcpConnect.open(
+                InetSocketAddress(spec.server.host, spec.server.port), attempt > 0, cancelled::get,
+                { pendingSocket = it }, protectSocket, onRetry = trace::tcpRetry
             )
-            val opened = KrotProtocol.open(rawSocket, spec, resumeTicket, log)
-            if (requireResume && !opened.resumeAccepted) {
+            trace.tcpReady()
+            check(!cancelled.get())
+            tlsStarted = true
+            val opened = KrotProtocol.open(rawSocket, spec, resumeTicket, log, {
+                tlsComplete = true
+                trace.tlsReady()
+            }, tlsTimeoutMs)
+            if (cancelled.get() || stopped.get()) {
                 opened.close()
-                throw IOException("KRot server did not accept the resume ticket")
+                error("KRot cancelled")
             }
+            trace.finish(null, false)
             return opened
         } catch (error: Throwable) {
-            runCatching { rawSocket.close() }
+            runCatching { pendingSocket?.close() }
+            trace.finish(error, cancelled.get())
+            if (tlsStarted && !tlsComplete && error is SocketTimeoutException) throw KrotTlsTimeout(error)
             throw error
-        }
-    }
-
-    private fun sleepForRetry(attempt: Int) {
-        val backoff = minOf(MAX_RESUME_BACKOFF_MS, BASE_RESUME_BACKOFF_MS * (attempt + 1))
-        try {
-            Thread.sleep(backoff)
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
+        } finally {
+            pendingSocket = null
         }
     }
 
     private fun startCounterLogger() {
         scope.launch {
-            delay(DATA_PLANE_IDLE_LOG_MS)
-            if (!stopped.get() && tunReadPackets.get() == 0L) {
-                lastError = "No packets read from Android TUN yet"
-                logCounters("KRot data-plane idle")
-            }
             while (isActive && !stopped.get()) {
                 delay(COUNTER_LOG_INTERVAL_MS)
-                logCounters("KRot data-plane counters")
+                if (!stopped.get()) logCounters(stop = false)
             }
         }
     }
 
-    private fun logCounters(prefix: String) {
+    private fun logCounters(stop: Boolean) {
+        val fields = counters.snapshot(stop) ?: return
+        FieldLog.event("krot_traffic", *fields)
+        if (!stop) return
         log(
-            "$prefix: " +
-                "tun_read_packets=${tunReadPackets.get()} " +
-                "tun_read_bytes=${tunReadBytes.get()} " +
-                "krot_uplink_packets=${krotUplinkPackets.get()} " +
-                "krot_uplink_bytes=${krotUplinkBytes.get()} " +
-                "krot_downlink_packets=${krotDownlinkPackets.get()} " +
-                "krot_downlink_bytes=${krotDownlinkBytes.get()} " +
-                "tun_write_packets=${tunWritePackets.get()} " +
-                "tun_write_bytes=${tunWriteBytes.get()} " +
-                "dropped_ipv6_packets=${droppedIpv6Packets.get()} " +
-                "resume_attempts=${resumeAttempts.get()} " +
-                "resume_successes=${resumeSuccesses.get()} " +
-                "last_error=${lastError ?: "none"}"
+            "KRot data-plane counters: " +
+                "tun_read_packets=${counters.tunReadPackets.get()} " +
+                "tun_read_bytes=${counters.tunReadBytes.get()} " +
+                "krot_uplink_packets=${counters.krotUplinkPackets.get()} " +
+                "krot_uplink_bytes=${counters.krotUplinkBytes.get()} " +
+                "krot_downlink_packets=${counters.krotDownlinkPackets.get()} " +
+                "krot_downlink_bytes=${counters.krotDownlinkBytes.get()} " +
+                "tun_write_packets=${counters.tunWritePackets.get()} " +
+                "tun_write_bytes=${counters.tunWriteBytes.get()} " +
+                "dropped_ipv6_packets=${counters.droppedIpv6Packets.get()} " +
+                "resume_attempts=${counters.resumeAttempts.get()} " +
+                "resume_successes=${counters.resumeSuccesses.get()} " +
+                "local_dns=${counters.localDns.get()} direct_up=${counters.directUp.get()} direct_down=${counters.directDown.get()}"
         )
     }
 
     private fun reportFailure(error: Throwable) {
         if (stopped.get()) return
-        lastError = error.message ?: error::class.java.simpleName
         if (failureReported.compareAndSet(false, true)) {
+            if (!cancelled.get()) FieldLog.failure("krot_plane_error", error, "probe" to verifying)
             onFailure(error)
         }
     }
 
     private companion object {
-        const val CONNECT_TIMEOUT_MS: Int = 12_000
         const val MAX_PACKET_SIZE: Int = 65_535
-        const val DATA_PLANE_IDLE_LOG_MS: Long = 5_000
-        const val COUNTER_LOG_INTERVAL_MS: Long = 10_000
-        const val RESUME_WINDOW_MS: Long = 85_000
-        const val BASE_RESUME_BACKOFF_MS: Long = 250
-        const val MAX_RESUME_BACKOFF_MS: Long = 4_000
+        const val COUNTER_LOG_INTERVAL_MS: Long = 60_000
+    }
+}
+
+/** Retry only TCP SYN timeouts. Neither TLS nor authentication belongs inside
+ * this loop. Resume already owns its retry policy. */
+internal object KrotTcpConnect {
+    fun open(
+        address: InetSocketAddress,
+        resume: Boolean,
+        cancelled: () -> Boolean,
+        pending: (Socket?) -> Unit,
+        protect: (Socket) -> Boolean,
+        socketFactory: () -> Socket = { Socket() },
+        clock: () -> Long = { System.nanoTime() / 1_000_000L },
+        onRetry: () -> Unit = {}
+    ): Socket {
+        val deadline = clock() + 12_000L
+        repeat(if (resume) 1 else 2) { attempt ->
+            val socket = socketFactory()
+            pending(socket)
+            try {
+                check(!cancelled())
+                socket.bind(null)
+                check(protect(socket)) { "KRot socket protection failed" }
+                socket.tcpNoDelay = true
+                val remaining = deadline - clock()
+                if (remaining <= 0) throw SocketTimeoutException()
+                val timeout = if (resume) remaining else minOf(remaining, 6_000L)
+                try {
+                    socket.connect(address, timeout.toInt())
+                    return socket
+                } catch (error: SocketTimeoutException) {
+                    if (resume || attempt != 0 || cancelled() || clock() >= deadline) throw error
+                    onRetry()
+                }
+            } catch (error: Throwable) {
+                runCatching { socket.close() }
+                pending(null)
+                throw error
+            }
+            runCatching { socket.close() }
+            pending(null)
+        }
+        throw SocketTimeoutException()
     }
 }
 
 private object KrotPacketTrace {
-    fun shouldLog(count: Long): Boolean =
-        count <= 10 || count == 25L || count == 50L || count == 100L || count % 250L == 0L
-
     fun version(packet: ByteArray): Int =
         if (packet.isEmpty()) -1 else (packet[0].toInt() ushr 4) and 0x0f
 
-    fun describe(packet: ByteArray): String {
-        if (packet.isEmpty()) return "empty"
-        val version = version(packet)
-        if (version != 4) return "ip_version=$version"
-        if (packet.size < 20) return "ipv4 truncated"
-        val src = addressAt(packet, 12)
-        val dst = addressAt(packet, 16)
-        val protocol = when (packet[9].toInt() and 0xff) {
-            1 -> "ICMP"
-            6 -> "TCP"
-            17 -> "UDP"
-            else -> "proto-${packet[9].toInt() and 0xff}"
-        }
-        return "IPv4 $protocol $src->$dst len=${packet.size}"
-    }
-
-    fun isRoutableDestination(packet: ByteArray): Boolean {
+    fun isRoutableDestination(packet: ByteArray, broadcast: Int): Boolean {
         if (packet.size < 20 || version(packet) != 4) return false
         val a = packet[16].toInt() and 0xff
         val b = packet[17].toInt() and 0xff
         val c = packet[18].toInt() and 0xff
         val d = packet[19].toInt() and 0xff
         if (a >= 224) return false
-        if (a == 255 && b == 255 && c == 255 && d == 255) return false
-        if (a == 10 && b == 66 && c == 0 && d == 255) return false
-        return true
+        return ((a shl 24) or (b shl 16) or (c shl 8) or d) != broadcast
     }
 
     fun repairIpv4Checksums(packet: ByteArray) {
@@ -508,14 +671,4 @@ private object KrotPacketTrace {
 
     private fun readU16(packet: ByteArray, offset: Int): Int =
         ((packet[offset].toInt() and 0xff) shl 8) or (packet[offset + 1].toInt() and 0xff)
-
-    private fun addressAt(packet: ByteArray, offset: Int): String {
-        if (packet.size < offset + 4) return "?.?.?.?"
-        return listOf(
-            packet[offset].toInt() and 0xff,
-            packet[offset + 1].toInt() and 0xff,
-            packet[offset + 2].toInt() and 0xff,
-            packet[offset + 3].toInt() and 0xff
-        ).joinToString(".")
-    }
 }

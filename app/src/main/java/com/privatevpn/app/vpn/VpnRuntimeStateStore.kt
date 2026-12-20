@@ -1,6 +1,11 @@
 package com.privatevpn.app.vpn
 
 import android.net.TrafficStats
+import com.privatevpn.app.core.log.FieldLog
+import com.privatevpn.app.core.log.DiagnosticRecord
+import com.privatevpn.app.vpn.tunnel.TunnelConnectRequest
+import java.util.UUID
+import com.privatevpn.app.profiles.model.ProfileType
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -27,9 +32,79 @@ data class VpnTrafficState(
     val samples: List<VpnTrafficSample> = emptyList()
 )
 
+internal sealed interface PendingTunnel {
+    class Xray(val request: TunnelConnectRequest) : PendingTunnel
+    class Krot(
+        val profileId: String,
+        val profileName: String,
+        val profileJson: String,
+        val dns: List<String>,
+        val selective: Boolean,
+        val packages: Set<String>
+    ) : PendingTunnel
+}
+
 object VpnRuntimeStateStore {
     private val runtimeOwnerLock = Any()
     private var runtimeOwnerToken: String? = null
+    private var ownerType: ProfileType? = null
+    private var pendingTunnel: PendingTunnel? = null
+    private var stopRequested = false
+    private var ownerStop: ((String) -> Result<Unit>)? = null
+    internal const val EXTRA_OWNER = "nora.vpn.runtime.owner"
+
+    /** Reserve synchronously before dispatching an Intent. Home and the tile
+     * cannot both launch different backends while Android creates a service. */
+    internal fun reserve(type: ProfileType, stop: (String) -> Result<Unit>): String? =
+        synchronized(runtimeOwnerLock) {
+            if (runtimeOwnerToken != null || _appTrafficMode.value == AppTrafficMode.KROT_TRAFFIC_BLOCKED) {
+                FieldLog.event("vpn_start_denied", "target" to type, "busy" to (runtimeOwnerToken != null))
+                return@synchronized null
+            }
+            val token = UUID.randomUUID().toString()
+            claimRuntimeOwner(token)
+            ownerType = type
+            FieldLog.begin(type)
+            stopRequested = false
+            ownerStop = stop
+            setStatus(VpnConnectionStatus.CONNECTING)
+            token
+        }
+
+    /** The service and controller share this process. Binder receives only a
+     * per-start token, never a large profile or a copy of the user's secrets. */
+    internal fun dispatch(owner: String, request: PendingTunnel, launch: () -> Unit) =
+        synchronized(runtimeOwnerLock) {
+            check(runtimeOwnerToken == owner && !stopRequested && pendingTunnel == null) { "VPN start superseded" }
+            pendingTunnel = request
+            try {
+                launch()
+            } catch (error: Throwable) {
+                pendingTunnel = null
+                throw error
+            }
+        }
+
+    internal fun consume(owner: String): PendingTunnel? = synchronized(runtimeOwnerLock) {
+        if (runtimeOwnerToken != owner) return@synchronized null
+        pendingTunnel.also { pendingTunnel = null }
+    }
+
+    internal fun activeType(): ProfileType? = synchronized(runtimeOwnerLock) { ownerType }
+
+    internal fun stopActive(expected: ProfileType? = null): Result<Unit> {
+        val request = synchronized(runtimeOwnerLock) {
+            if (expected != null && expected != ownerType) return Result.success(Unit)
+            val token = runtimeOwnerToken ?: return Result.success(Unit)
+            val stop = ownerStop ?: return Result.success(Unit)
+            FieldLog.event("vpn_stop_requested", "backend" to ownerType, "status" to _status.value)
+            stopRequested = true
+            token to stop
+        }
+        // Keep calls to Android services or Go outside the ownership lock.
+        return request.second(request.first)
+    }
+
 
     private val _status = MutableStateFlow(VpnConnectionStatus.NO_PERMISSION)
     val status: StateFlow<VpnConnectionStatus> = _status.asStateFlow()
@@ -52,6 +127,7 @@ object VpnRuntimeStateStore {
     private var trafficSampler: Job? = null
 
     fun setStatus(status: VpnConnectionStatus) {
+        if (_status.value != status) FieldLog.event("vpn_status", "previous" to _status.value, "status" to status)
         _status.value = status
         if (status != VpnConnectionStatus.ERROR) {
             _lastError.value = null
@@ -103,6 +179,9 @@ object VpnRuntimeStateStore {
         return synchronized(runtimeOwnerLock) {
             if (runtimeOwnerToken != ownerToken) return@synchronized false
             runtimeOwnerToken = null
+            pendingTunnel = null
+            ownerType = null
+            ownerStop = null
             stopTrafficSampling()
             setInternalDataPlanePort(null)
             setAppTrafficMode(AppTrafficMode.UNKNOWN)
@@ -111,19 +190,33 @@ object VpnRuntimeStateStore {
         }
     }
 
-    fun finishRuntimeErrorForOwner(ownerToken: String, message: String): Boolean {
+    fun finishRuntimeErrorForOwner(
+        ownerToken: String,
+        message: String,
+        trafficMode: AppTrafficMode = AppTrafficMode.UNKNOWN
+    ): Boolean {
         return synchronized(runtimeOwnerLock) {
             if (runtimeOwnerToken != ownerToken) return@synchronized false
-            runtimeOwnerToken = null
+            if (trafficMode != AppTrafficMode.KROT_TRAFFIC_BLOCKED) {
+                runtimeOwnerToken = null
+                pendingTunnel = null
+                ownerType = null
+                ownerStop = null
+            }
             stopTrafficSampling()
             setInternalDataPlanePort(null)
-            setAppTrafficMode(AppTrafficMode.UNKNOWN)
+            setAppTrafficMode(trafficMode)
             setError(message)
             true
         }
     }
 
+    internal fun reportIdleError(message: String) = synchronized(runtimeOwnerLock) {
+        if (runtimeOwnerToken == null) setError(message)
+    }
+
     fun setError(message: String) {
+        FieldLog.event("vpn_error", "previous" to _status.value, "code" to DiagnosticRecord.code(message))
         _status.value = VpnConnectionStatus.ERROR
         _lastError.value = message
     }
@@ -133,6 +226,7 @@ object VpnRuntimeStateStore {
     }
 
     fun setAppTrafficMode(mode: AppTrafficMode) {
+        if (_appTrafficMode.value != mode) FieldLog.event("traffic_mode", "mode" to mode)
         _appTrafficMode.value = mode
     }
 
@@ -153,6 +247,7 @@ object VpnRuntimeStateStore {
             var previousTx = TrafficStats.getUidTxBytes(uid).coerceAtLeast(0L)
             var previousRx = TrafficStats.getUidRxBytes(uid).coerceAtLeast(0L)
             var previousAt = System.currentTimeMillis()
+            var nextReport = 60L
             while (isActive) {
                 delay(1_000)
                 val now = System.currentTimeMillis()
@@ -174,6 +269,10 @@ object VpnRuntimeStateStore {
                         downlinkBytesPerSecond = downDelta * 1_000L / elapsedMs
                     )).takeLast(MAX_TRAFFIC_SAMPLES)
                 )
+                if (seconds >= nextReport) {
+                    reportTraffic(_traffic.value, seconds, false)
+                    nextReport = seconds + 60
+                }
                 previousTx = tx
                 previousRx = rx
                 previousAt = now
@@ -181,9 +280,18 @@ object VpnRuntimeStateStore {
         }
     }
 
+    private fun reportTraffic(state: VpnTrafficState, seconds: Long, finalSample: Boolean) {
+        FieldLog.event("uid_traffic", "final" to finalSample, "seconds" to seconds,
+            "up_bytes" to state.uplinkBytes, "down_bytes" to state.downlinkBytes,
+            "recent_up_peak_bps" to state.samples.maxOfOrNull { it.uplinkBytesPerSecond },
+            "recent_down_peak_bps" to state.samples.maxOfOrNull { it.downlinkBytesPerSecond })
+    }
+
     @Synchronized
     fun stopTrafficSampling() {
         trafficSampler?.cancel()
+        val last = _traffic.value
+        last.connectedAtMs?.let { reportTraffic(last, ((System.currentTimeMillis() - it) / 1000L).coerceAtLeast(0), true) }
         trafficSampler = null
         _traffic.value = VpnTrafficState()
     }

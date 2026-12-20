@@ -444,8 +444,13 @@ fun NoraActiveServerCard(
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     ServerPill(
-                        text = if (vpnStatus == VpnConnectionStatus.CONNECTED) "В сети" else "Готов",
-                        accent = if (vpnStatus == VpnConnectionStatus.CONNECTED) NoraGreen else NoraAmber
+                        text = when (vpnStatus) {
+                            VpnConnectionStatus.CONNECTED -> "В сети"
+                            VpnConnectionStatus.CONNECTING -> "Подключение"
+                            VpnConnectionStatus.ERROR -> "Нет связи"
+                            else -> "Готов"
+                        },
+                        accent = stateColor
                     )
                     Spacer(Modifier.weight(1f))
                     ServerPill(text = protocolLabel.ifBlank { "VPN" }, accent = NoraAmber)
@@ -631,7 +636,7 @@ fun NoraWelcomeScene(
                 .padding(horizontal = 28.dp, vertical = 30.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Text("NORA VPN", color = NoraText, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.SemiBold)
+            Text("NORA VPN", color = NoraText, style = MaterialTheme.typography.titleLarge, textAlign = TextAlign.Center, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.height(10.dp))
             Text(
                 "Приватное соединение начинается с вашего профиля",

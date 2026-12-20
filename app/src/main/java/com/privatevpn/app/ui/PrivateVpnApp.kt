@@ -367,6 +367,7 @@ fun PrivateVpnApp(
             composable(AppDestination.Home.route) {
                 HomeScreen(
                     vpnStatus = uiState.vpnStatus,
+                    trafficBlocked = uiState.appTrafficMode == com.privatevpn.app.vpn.AppTrafficMode.KROT_TRAFFIC_BLOCKED,
                     traffic = uiState.traffic,
                     profilesLoaded = uiState.profilesLoaded,
                     connectionErrorMessage = uiState.connectionError,
@@ -484,6 +485,8 @@ fun PrivateVpnApp(
             composable(AppDestination.Logs.route) {
                 LogsScreen(
                     logs = uiState.eventLogs,
+                    exporting = appViewModel.exportingJournal.collectAsStateWithLifecycle().value,
+                    onExport = appViewModel::exportJournal,
                     levelToLabel = { level ->
                         when (level) {
                             LogLevel.INFO -> stringResource(R.string.log_level_info)

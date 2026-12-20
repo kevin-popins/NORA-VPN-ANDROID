@@ -12,7 +12,9 @@ data class KrotConnectionSpec(
     val server: KrotServerSpec,
     val credentials: KrotCredentialsSpec,
     val tunnel: KrotTunnelSpec,
-    val normalizedJson: String
+    val normalizedJson: String,
+    val displayName: String? = null,
+    val routing: KrotRouting? = null
 ) {
     val dnsServers: List<String>
         get() = tunnel.dns.ifEmpty { DefaultDnsProvider.defaultServers }
@@ -38,6 +40,7 @@ data class KrotConnectionSpec(
                 .trim()
             require(encodedPayload.isNotBlank()) { "KRot: пустой payload ключа." }
 
+            require(encodedPayload.length <= 1_398_104) { "KRot: oversized key" }
             val decodedJson = decodeBase64Url(encodedPayload)
             return parseJson(decodedJson)
         }
@@ -57,6 +60,7 @@ data class KrotConnectionSpec(
             require(schema == SCHEMA) { "KRot: неподдерживаемая schema '$schema'." }
 
             val profileId = root.requiredString("profile_id")
+            val routing = KrotRouting.parse(root)
             val transportProfile = root.requiredString("transport_profile")
             require(transportProfile == TRANSPORT_TLS_HTTP_COVER) {
                 "KRot: transport_profile '$transportProfile' пока не поддерживается."
@@ -71,6 +75,9 @@ data class KrotConnectionSpec(
                     .ifBlank { serverJson.requiredString("tls_name") }
             )
 
+            require(listOf(server.host, server.tlsName, server.coverHost).all { host ->
+                host.length in 1..253 && host.all { it.code in 33..126 }
+            }) { "KRot: invalid server name" }
             val credentialsJson = root.requiredObject("credentials")
             val credentialKey = credentialsJson.requiredString("credential_key")
             require(decodeCredentialKey(credentialKey).isNotEmpty()) {
@@ -88,6 +95,25 @@ data class KrotConnectionSpec(
                 cidr = tunnelJson.requiredString("cidr"),
                 dns = tunnelJson.optStringArray("dns")
             )
+            KrotRouting.parseV4(tunnel.clientIp)
+            KrotRouting.parseV4(tunnel.serverIp)
+            if (routing != null) {
+                require(decodeCredentialKey(credentialKey).size == 32)
+                require(profileId.length <= 256 && profileId.none(Char::isISOControl))
+                require(credentials.credentialId.none(Char::isISOControl))
+                val label = root.getString("display_name")
+                require(label.isNotBlank() && label.length <= 256 && label.none(Char::isISOControl))
+                KrotRouting.parseV4(server.host)
+                for (host in listOf(server.tlsName, server.coverHost)) {
+                    require(host.split('.').all { part ->
+                        part.length in 1..63 && !part.startsWith('-') && !part.endsWith('-') &&
+                            part.all { it.isLetterOrDigit() || it == '-' }
+                    })
+                }
+                tunnel.checkSubnet()
+                require(tunnel.dns.size in 1..8 && tunnel.dns.size == tunnelJson.getJSONArray("dns").length())
+                tunnel.dns.forEach(KrotRouting::parseV4)
+            }
             require(tunnel.clientIp != tunnel.serverIp) {
                 "KRot: tunnel.client_ip и tunnel.server_ip должны отличаться."
             }
@@ -102,7 +128,12 @@ data class KrotConnectionSpec(
                 server = server,
                 credentials = credentials,
                 tunnel = tunnel,
-                normalizedJson = root.toString(2)
+                normalizedJson = if (routing == null) root.toString(2) else root.toString(),
+                routing = routing,
+                displayName = (root.opt("display_name") as? String)?.trim()?.takeIf {
+                    it.isNotBlank() && it.length <= 256 && it.none(Char::isISOControl) &&
+                        !it.contains(credentialKey) && !it.contains(KEY_PREFIX, true)
+                }
             )
         }
 
@@ -166,6 +197,23 @@ data class KrotTunnelSpec(
     val cidr: String,
     val dns: List<String>
 ) {
+    internal fun checkSubnet() {
+        val (network, bits) = KrotRouting.parseCidr(cidr)
+        require(bits in 16..24) { "Unsupported KRot tunnel prefix" }
+        val hostMask = (1 shl (32 - bits)) - 1
+        for (text in listOf(clientIp, serverIp)) {
+            val ip = KrotRouting.parseV4(text)
+            require((ip and hostMask.inv()) == network && ip != network && ip != (network or hostMask)) {
+                "Invalid KRot tunnel address"
+            }
+        }
+    }
+
+    internal fun broadcast(): Int {
+        val (network, bits) = KrotRouting.parseCidr(cidr)
+        return network or ((1 shl (32 - bits)) - 1)
+    }
+
     fun prefixLength(defaultPrefix: Int = 24): Int {
         val value = cidr.substringAfter('/', missingDelimiterValue = defaultPrefix.toString())
         return value.toIntOrNull() ?: defaultPrefix

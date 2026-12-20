@@ -15,24 +15,25 @@ class NoraBackgroundAssetsTest {
             ?: error("Cannot find the checked-in offline background asset manifest")
 
     @Test
-    fun `all six new offline scenes are selected by their region and match the pinned manifest`() {
+    fun `regional offline scenes are selected by their region and match the pinned manifest`() {
         val manifest = JSONObject(File(root, "assets/backgrounds/manifest.json").readText())
         val assets = manifest.getJSONArray("assets")
         val entries = (0 until assets.length()).associate { index ->
             val entry = assets.getJSONObject(index)
             entry.getString("resource") to entry
         }
-        assertEquals(58, assets.length())
+        assertEquals(67, assets.length())
         assertEquals(assets.length(), entries.size)
         assertEquals(assets.length(), manifest.getInt("asset_count"))
         assertEquals("11.3.0", manifest.getJSONObject("encoder").getString("pillow"))
         assertEquals("1.5.0", manifest.getJSONObject("encoder").getString("libwebp"))
 
-        val backgrounds = listOf("Bermuda", "Ватикан").flatMap { name ->
+        val backgrounds = listOf("Bermuda", "Ватикан", "Япония", "Румыния +", "Южная Корея").flatMap { name ->
             requireNotNull(resolveNoraRegion(name)).backgroundNames
         }
         assertEquals(
-            listOf("bermuda1", "bermuda2", "bermuda3", "vatican1", "vatican2", "vatican3"),
+            listOf("bermuda1", "bermuda2", "bermuda3", "vatican1", "vatican2", "vatican3",
+                "japan1", "japan2", "japan3", "romania1", "romania2", "romania3", "korea1", "korea2", "korea3"),
             backgrounds
         )
         backgrounds.forEach { name ->

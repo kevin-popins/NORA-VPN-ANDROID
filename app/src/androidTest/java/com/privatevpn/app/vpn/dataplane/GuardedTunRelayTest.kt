@@ -109,7 +109,7 @@ class GuardedTunRelayTest {
             uidAllowed = { it == TRUSTED_UID },
             configuredDns = setOf(InetAddress.getByName("192.0.2.53"))
         )
-        val dataPlane = Tun2ProxyDataPlane { }
+        val dataPlane = Tun2ProxyDataPlane(androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().targetContext) { }
         try {
             // Virtual DNS answers locally. No SOCKS connection or external request is required.
             dataPlane.start("127.0.0.1", 9, "synthetic-user", "synthetic-password",
@@ -148,8 +148,8 @@ class GuardedTunRelayTest {
         assumeFalse("Leave the existing VPN runtime untouched", PrivateVpnService.isRunning())
         val firstTun = pair()
         val secondTun = pair()
-        val first = Tun2ProxyDataPlane { }
-        val second = Tun2ProxyDataPlane { }
+        val first = Tun2ProxyDataPlane(androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().targetContext) { }
+        val second = Tun2ProxyDataPlane(androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().targetContext) { }
         val policy = TunPacketPolicy { _, _ -> true }
         try {
             first.start("127.0.0.1", 9, "synthetic-user", "synthetic-password",

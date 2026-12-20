@@ -1,5 +1,6 @@
 package com.privatevpn.app.core.backend.xray
 
+import com.privatevpn.app.core.log.FieldLog
 import android.content.Context
 import android.os.Build
 import java.io.File
@@ -21,6 +22,7 @@ class XrayBinaryManager(
     )
 
     fun prepareBinary(): PreparedBinary {
+        val startedAt = System.nanoTime()
         val resolvedBinary = resolveBinaryFromNativeLibraryDir()
         val runtimeDir = prepareRuntimeDirectory()
         val versionOutput = verifyBinaryLaunch(
@@ -40,7 +42,13 @@ class XrayBinaryManager(
             sourceDescription = sourceDescription,
             geoIpFile = runtimeDir.resolve("geoip.dat").takeIf { it.exists() },
             geoSiteFile = runtimeDir.resolve("geosite.dat").takeIf { it.exists() }
-        )
+        ).also { binary ->
+            FieldLog.event(
+                "xray_binary_verified", "geoip" to (binary.geoIpFile != null),
+                "geosite" to (binary.geoSiteFile != null),
+                "elapsed_ms" to (System.nanoTime() - startedAt) / 1_000_000L
+            )
+        }
     }
 
     private data class ResolvedNativeBinary(
@@ -58,6 +66,7 @@ class XrayBinaryManager(
         val xrayFile = File(nativeDirectory, XRAY_LIBRARY_FILENAME)
 
         if (!xrayFile.exists()) {
+            FieldLog.event("xray_binary_check_failed", "reason" to "missing")
             throw IllegalStateException(buildMissingBinaryMessage(nativeDirectory))
         }
 
@@ -88,6 +97,7 @@ class XrayBinaryManager(
             }
         }.onFailure { error ->
             if (error !is FileNotFoundException) {
+                FieldLog.event("xray_binary_check_failed", "reason" to "assets")
                 throw IllegalStateException("Ошибка копирования asset '$assetPath': ${error.message}", error)
             }
         }
@@ -106,6 +116,7 @@ class XrayBinaryManager(
                 }
                 .start()
         }.getOrElse { error ->
+            FieldLog.event("xray_binary_check_failed", "reason" to "spawn")
             throw IllegalStateException(
                 "Xray binary не запускается из nativeLibraryDir: ${error.message ?: "неизвестная ошибка"}",
                 error
@@ -115,6 +126,7 @@ class XrayBinaryManager(
         val finished = process.waitFor(VERIFY_TIMEOUT_SEC, TimeUnit.SECONDS)
         if (!finished) {
             process.destroyForcibly()
+            FieldLog.event("xray_binary_check_failed", "reason" to "timeout")
             throw IllegalStateException("Проверка Xray binary превысила таймаут")
         }
 
@@ -123,6 +135,7 @@ class XrayBinaryManager(
         }.getOrDefault("")
 
         if (process.exitValue() != 0) {
+            FieldLog.event("xray_binary_check_failed", "reason" to "exit", "exit_code" to process.exitValue())
             throw IllegalStateException(
                 "Xray binary завершился с кодом ${process.exitValue()} при проверке version. " +
                     "Вывод: ${output.ifBlank { "пусто" }}"
@@ -130,6 +143,7 @@ class XrayBinaryManager(
         }
 
         if (output.isBlank()) {
+            FieldLog.event("xray_binary_check_failed", "reason" to "empty_version")
             throw IllegalStateException("Xray binary не вернул вывод при команде version")
         }
 

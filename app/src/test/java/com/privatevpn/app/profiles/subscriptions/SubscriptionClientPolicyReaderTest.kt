@@ -33,7 +33,7 @@ class SubscriptionClientPolicyReaderTest {
     }
 
     @Test fun `display only negotiation and full envelope preserve nullable label`() {
-        assertEquals("display-v1", SubscriptionClientPolicyReader.requestHeaders["X-Nora-Capabilities"])
+        assertEquals("display-v1, krot-v1", SubscriptionClientPolicyReader.requestHeaders["X-Nora-Capabilities"])
         assertEquals(true, read()?.`protected`)
         assertEquals(now + 300_000, read()?.expiresAtMs)
         assertNull(read(changed { it.getJSONObject("display").put("public_label", JSONObject.NULL) })?.publicLabel)

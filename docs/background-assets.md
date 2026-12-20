@@ -10,6 +10,9 @@ crossfade. Reduced motion uses each region's first image.
 
 | Region | Android resource stems | Approved PNG originals, in cycle order |
 | --- | --- | --- |
+| Япония / JP / 🇯🇵 | `nora_location_japan1`–`nora_location_japan3` | Flag over Tokyo, Mount Fuji, Kyoto |
+| Румыния / RO / 🇷🇴 | `nora_location_romania1`–`nora_location_romania3` | Flag over Bucharest, Peleș Castle, Brașov |
+| Южная Корея / KR / 🇰🇷 | `nora_location_korea1`–`nora_location_korea3` | Flag over Seoul, Gyeonghoeru Pavilion, Gwangan Bridge |
 | Бермуды / BM / 🇧🇲 | `nora_location_bermuda1`–`nora_location_bermuda3` | Бермудский треугольник_ остров и затонувший корабль-1.png; Золотой час над бермудской гаванью-2.png; Бермудское побережье в закатном свете-3.png |
 | Ватикан / VA / 🇻🇦 | `nora_location_vatican1`–`nora_location_vatican3` | Ватикан на золотом закате.png; Сикстинская капелла в золотом свете.png; Золотой закат в Ватиканских садах.png |
 
@@ -38,7 +41,7 @@ python tools/background_assets.py verify --reencode
 ```
 
 `assets/backgrounds/manifest.json` records source and output paths, hashes,
-dimensions, byte counts and encoder settings for all 58 resources. Verification
+dimensions, byte counts and encoder settings for all 67 resources. Verification
 checks the complete inventory, hashes, dimensions and pixel equality for RGBA
 images. `--reencode` also checks that regeneration produces identical bytes.
 

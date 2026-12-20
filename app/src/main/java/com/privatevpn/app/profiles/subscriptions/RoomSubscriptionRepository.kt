@@ -4,8 +4,8 @@ import android.content.Context
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
-import android.util.Log
 import androidx.room.withTransaction
+import com.privatevpn.app.core.log.FieldLog
 import com.privatevpn.app.profiles.db.PrivateVpnDatabase
 import com.privatevpn.app.profiles.db.ProfileDao
 import com.privatevpn.app.profiles.db.SubscriptionSourceDao
@@ -17,6 +17,7 @@ import com.privatevpn.app.profiles.model.SubscriptionSource
 import com.privatevpn.app.profiles.model.SubscriptionSourceType
 import com.privatevpn.app.profiles.model.SubscriptionSyncDiagnostics
 import com.privatevpn.app.profiles.model.SubscriptionSyncStatus
+import com.privatevpn.app.profiles.model.ProfileType
 import com.privatevpn.app.profiles.model.VpnProfile
 import com.privatevpn.app.profiles.model.ImportedProfileDraft
 import com.privatevpn.app.profiles.repository.toDomain
@@ -107,11 +108,30 @@ class RoomSubscriptionRepository(
         )
         onPrepared(source)
         subscriptionSourceDao.upsert(source.toEntity())
+        FieldLog.event("sub_source_added")
         return source
     }
 
     /** QR/direct validated import: no success is exposed until fresh content is committed. */
     override suspend fun importValidatedSubscription(sourceUrl: String, displayName: String?): SubscriptionSource {
+        val startNs = System.nanoTime()
+        FieldLog.event("sub_import_start")
+        return try {
+            importValidated(sourceUrl, displayName).also {
+                FieldLog.event("sub_import_done", "profiles" to it.profileCount, "elapsed_ms" to elapsedMs(startNs))
+            }
+        } catch (error: Throwable) {
+            val result = when (error) {
+                is CancellationException -> "cancelled"
+                is SubscriptionImportException -> error.reason.name
+                else -> "failed"
+            }
+            FieldLog.event("sub_import_end", "result" to result, "elapsed_ms" to elapsedMs(startNs))
+            throw error
+        }
+    }
+
+    private suspend fun importValidated(sourceUrl: String, displayName: String?): SubscriptionSource {
         val normalizedUrl = try {
             SubscriptionUrlValidator.validate(ImportInputNormalizer.normalize(
                 HappCrypt5Decryptor.decryptIfNeeded(ImportInputNormalizer.normalize(sourceUrl))
@@ -130,6 +150,7 @@ class RoomSubscriptionRepository(
                     .sortedWith(compareByDescending<SubscriptionSource> { it.profileCount > 0 || it.lastSuccessAtMs != null }
                         .thenBy { it.createdAtMs })
                     .firstOrNull()
+                FieldLog.event("sub_import_source", "existing" to (existing != null))
                 val source = existing ?: addSubscriptionPrepared(normalizedUrl, displayName) { provisionalId = it.id }
                 refreshLocks.getOrPut(source.id) { Mutex() }.withLock {
                     val before = subscriptionSourceDao.findById(source.id)
@@ -159,6 +180,7 @@ class RoomSubscriptionRepository(
                 } catch (_: Throwable) {
                     cleanupFailed = true
                 }
+                FieldLog.event("sub_import_cleanup", "provisional" to (provisionalId != null), "failed" to cleanupFailed)
                 when {
                     error is CancellationException -> throw error
                     cleanupFailed -> throw SubscriptionImportException(SubscriptionImportFailure.STORAGE_ERROR)
@@ -182,6 +204,7 @@ class RoomSubscriptionRepository(
             profileDao.deleteBySubscriptionId(subscriptionId)
             subscriptionSourceDao.deleteById(subscriptionId)
         }
+        FieldLog.event("sub_deleted")
     }
 
     override suspend fun renameSubscription(subscriptionId: String, displayName: String) {
@@ -216,6 +239,7 @@ class RoomSubscriptionRepository(
                 updatedAtMs = clock()
             ).toEntity()
         )
+        FieldLog.event("sub_enabled", "enabled" to enabled)
     }
 
     override suspend fun setAutoUpdateEnabled(subscriptionId: String, enabled: Boolean) {
@@ -226,6 +250,7 @@ class RoomSubscriptionRepository(
                 updatedAtMs = clock()
             ).toEntity()
         )
+        FieldLog.event("sub_auto_setting", "enabled" to enabled)
     }
 
     override suspend fun setUpdateIntervalMinutes(subscriptionId: String, minutes: Int) {
@@ -237,6 +262,7 @@ class RoomSubscriptionRepository(
                 updatedAtMs = clock()
             ).toEntity()
         )
+        FieldLog.event("sub_auto_interval", "minutes" to normalized)
     }
 
     override suspend fun setLastSelectedProfile(subscriptionId: String, profileId: String?) {
@@ -247,6 +273,8 @@ class RoomSubscriptionRepository(
                 updatedAtMs = clock()
             ).toEntity()
         )
+        FieldLog.event("sub_selection_saved", "selected" to !profileId.isNullOrBlank(),
+            "unchanged" to (current.lastSelectedProfileId == profileId?.trim()?.takeIf { it.isNotBlank() }))
     }
 
     override suspend fun refreshSubscription(subscriptionId: String, force: Boolean): SubscriptionRefreshResult =
@@ -255,6 +283,30 @@ class RoomSubscriptionRepository(
         }
 
     private suspend fun refreshSubscriptionLocked(subscriptionId: String, force: Boolean, requireValidatedImport: Boolean = false): SubscriptionRefreshResult {
+        val startNs = System.nanoTime()
+        val trigger = when {
+            requireValidatedImport -> "import"
+            force -> "manual"
+            else -> "auto"
+        }
+        FieldLog.event("sub_refresh_start", "trigger" to trigger)
+        return try {
+            refreshContent(subscriptionId, force, requireValidatedImport).also {
+                FieldLog.event("sub_refresh_end", "trigger" to trigger, "status" to it.status,
+                    "accepted" to it.acceptance, "profiles" to it.importedProfilesCount,
+                    "invalid" to it.invalidEntriesCount, "elapsed_ms" to elapsedMs(startNs))
+            }
+        } catch (error: Throwable) {
+            if (error is CancellationException) {
+                FieldLog.event("sub_refresh_cancelled", "trigger" to trigger, "elapsed_ms" to elapsedMs(startNs))
+            } else {
+                FieldLog.failure("sub_refresh_aborted", error, "trigger" to trigger, "elapsed_ms" to elapsedMs(startNs))
+            }
+            throw error
+        }
+    }
+
+    private suspend fun refreshContent(subscriptionId: String, force: Boolean, requireValidatedImport: Boolean): SubscriptionRefreshResult {
         val source = subscriptionSourceDao.findById(subscriptionId)?.toDomain()
             ?: return SubscriptionRefreshResult(
                 subscriptionId = subscriptionId,
@@ -262,7 +314,7 @@ class RoomSubscriptionRepository(
                 importedProfilesCount = 0,
                 invalidEntriesCount = 0,
                 message = "Подписка не найдена"
-            )
+            ).also { FieldLog.event("sub_refresh_skip", "reason" to "missing") }
 
         val meta = SubscriptionMetadataCodec.decode(source.metadata)
         var resolvedTitle = meta.displayTitle ?: source.displayName
@@ -294,6 +346,7 @@ class RoomSubscriptionRepository(
         var diagnostics = meta.diagnostics ?: SubscriptionSyncDiagnostics()
 
         if (!source.enabled) {
+            FieldLog.event("sub_refresh_skip", "reason" to "disabled")
             if (!requireValidatedImport) {
                 subscriptionSourceDao.upsert(
                     source.copy(
@@ -312,6 +365,7 @@ class RoomSubscriptionRepository(
         }
 
         if (!force && !isDueForAutoUpdate(source, clock())) {
+            FieldLog.event("sub_refresh_skip", "reason" to "not_due")
             return SubscriptionRefreshResult(
                 subscriptionId = subscriptionId,
                 status = source.syncStatus,
@@ -332,7 +386,8 @@ class RoomSubscriptionRepository(
             )
         }
 
-        Log.i(TAG, "refresh start id=$subscriptionId")
+        FieldLog.event("sub_refresh_ready", "mode" to configuredClientMode, "previous" to source.profileCount,
+            "selection" to (source.lastSelectedProfileId != null), "policy" to (meta.clientPolicy != null))
 
         return runCatching {
             currentCoroutineContext().ensureActive()
@@ -344,10 +399,12 @@ class RoomSubscriptionRepository(
                 compatibilityHwid = compatibilityHwid
             )
             var initialFailure: Throwable? = null
+            val noraOrigin = isNoraSubscription(source.sourceUrl)
             var response = runCatching {
-                fetchSubscriptionPayload(selectedAttempt, source.etag, source.lastModified, !force)
+                // A cached legacy variant need not contain the new provider capabilities.
+                fetchSubscriptionPayload(selectedAttempt, source.etag, source.lastModified, !force && !noraOrigin)
             }.getOrElse { error ->
-                if (error is CancellationException) throw error
+                if (error is CancellationException || error is SubscriptionAccessDenied) throw error
                 initialFailure = error
                 SubscriptionHttpResponse(0, "", 0, null, emptyMap(), "", null, null, null, false,
                     selectedAttempt.endpointUrl, emptyList())
@@ -398,13 +455,6 @@ class RoomSubscriptionRepository(
                 metadataExtracted = firstHeaderMeta.extractedMetadataSummary,
                 metadataIgnored = firstHeaderMeta.ignoredMetadataSummary,
                 payloadPreview = response.bodyPreview
-            )
-
-            Log.i(
-                TAG,
-                "http id=$subscriptionId mode=${configuredClientMode.wireValue} endpoint=${selectedAttempt.endpointVariant} " +
-                    "status=${response.statusCode} type=${response.contentType ?: "-"} " +
-                    "len=${response.bodyLength}"
             )
 
             if (response.notModified) {
@@ -459,6 +509,8 @@ class RoomSubscriptionRepository(
                     updatedAtMs = startedAt
                 )
                 subscriptionSourceDao.upsert(refreshed.toEntity())
+                FieldLog.event("sub_apply", "action" to "unchanged", "profiles" to refreshed.profileCount,
+                    "policy" to "retained")
                 return@runCatching SubscriptionRefreshResult(
                     subscriptionId = subscriptionId,
                     status = refreshed.syncStatus,
@@ -471,18 +523,23 @@ class RoomSubscriptionRepository(
             val body = response.body.orEmpty()
             val initialMetadataAcceptable = response.metadataHeaderValues.isEmpty() ||
                 SubscriptionClientPolicyReader.canAdopt(meta.clientPolicy, firstPolicy)
+            FieldLog.event("sub_policy_check", "present" to response.metadataHeaderValues.isNotEmpty(),
+                "valid" to (firstPolicy != null), "accepted" to initialMetadataAcceptable)
             if (!initialMetadataAcceptable) initialFailure = IllegalArgumentException("Invalid or conflicting subscription metadata")
             var parsedData = runCatching {
                 parseSubscriptionPayload(source, if (initialMetadataAcceptable) body else "", response.headers, startedAt, previousChildProfiles)
             }.getOrElse { error ->
                 if (error is CancellationException) throw error
+                FieldLog.failure("sub_parse_error", error, "retry" to false)
                 initialFailure = error
                 parseSubscriptionPayload(source, "", emptyMap(), startedAt, previousChildProfiles)
             }
             if (response.metadataHeaderValues.isNotEmpty() && response.statusCode == 200 && !isPolicyBodyValidated(parsedData)) {
+                FieldLog.event("sub_policy_reject", "reason" to "incomplete_body")
                 initialFailure = IllegalArgumentException("Incomplete authoritative subscription body")
                 parsedData = parseSubscriptionPayload(source, "", emptyMap(), startedAt, previousChildProfiles)
             }
+            require(!parsedData.hasKrot || response.krotNegotiated) { "Unexpected KRot subscription origin" }
             if (isPolicyBodyValidated(parsedData)) selectedIncomingPolicy = firstPolicy
             var selectedBodySignature = bodySignature(body)
             providerSite = parsedData.providerSite ?: providerSite
@@ -490,17 +547,11 @@ class RoomSubscriptionRepository(
             var compatibilityMode = parsedData.compatibilityMode ?: firstHeaderMeta.compatibilityMode
             var retryWithHwid = false
 
-            Log.i(
-                TAG,
-                "attempt parsed id=$subscriptionId source=${selectedAttempt.endpointVariant} status=${response.statusCode} " +
-                    "bodySig=$selectedBodySignature rawLines=${parsedData.parseResult.rawLineCount} " +
-                    "discovered=${parsedData.parseResult.discoveredEntriesCount} connectable=${parsedData.connectableProfiles.size} " +
-                    "markers=${parsedData.markerEntriesCount}"
-            )
-
-            val probeDueToHwidHeaders = shouldRetryWithCompatibilityHwid(response = response, parsedData = parsedData)
-            val probeDueToMissingShortId = shouldProbeAlternativeClientMode(
-                subscriptionId = subscriptionId,
+            // A negotiated KRot response is already authoritative. A Happ fallback
+            // would drop its KRot entries and could consume another device slot.
+            val krotBody = parsedData.hasKrot || body.contains("nora1.", ignoreCase = true)
+            val probeDueToHwidHeaders = !noraOrigin && !krotBody && shouldRetryWithCompatibilityHwid(response = response, parsedData = parsedData)
+            val probeDueToMissingShortId = !noraOrigin && !krotBody && shouldProbeAlternativeClientMode(
                 parsedData = parsedData,
                 selectedAttempt = selectedAttempt
             )
@@ -509,15 +560,20 @@ class RoomSubscriptionRepository(
                 val retryAttempts = buildCompatibilityRetryAttempts(
                     sourceUrl = source.sourceUrl,
                     compatibilityHwid = compatibilityHwid,
-                    configuredMode = configuredClientMode,
-                    currentAttempt = selectedAttempt
+                    // A conditional GET that produced a complete 200 already supplied
+                    // fresh bytes. Preserve unconditional recovery after a failed,
+                    // redirected, partial or unusable response. A 304 returned above.
+                    completedAttempt = selectedAttempt.takeIf {
+                        response.statusCode == HttpURLConnection.HTTP_OK && response.redirectCount == 0 &&
+                            initialFailure == null && body.isNotBlank() &&
+                            parsedData.parseResult.invalidEntriesCount == 0 &&
+                            (parsedData.markerEntriesCount > 0 && parsedData.visibleProfiles.isEmpty() ||
+                                isPolicyBodyValidated(parsedData))
+                    }
                 )
 
-                Log.i(
-                    TAG,
-                    "compat probe id=$subscriptionId reasonHwid=$probeDueToHwidHeaders " +
-                        "reasonMissingShortId=$probeDueToMissingShortId retryCandidates=${retryAttempts.size}"
-                )
+                FieldLog.event("sub_compat_probe", "candidates" to retryAttempts.size,
+                    "device_check" to probeDueToHwidHeaders, "missing_parameter" to probeDueToMissingShortId)
 
                 var bestResponse = response
                 var bestParsedData = parsedData
@@ -536,20 +592,16 @@ class RoomSubscriptionRepository(
                         )
                     }.onFailure { error ->
                         if (error is CancellationException) throw error
-                        Log.w(
-                            TAG,
-                            "compat retry failed id=$subscriptionId endpoint=${attempt.endpointVariant} mode=${attempt.clientMode.wireValue} type=${error::class.java.simpleName}"
-                        )
+                        FieldLog.event("sub_compat_skip", "reason" to "fetch")
                     }.getOrNull() ?: continue
 
                     val retryPolicy = incomingPolicy(retryResponse)
-                    if (retryResponse.metadataHeaderValues.isNotEmpty() && !SubscriptionClientPolicyReader.canAdopt(meta.clientPolicy, retryPolicy)) continue
+                    if (retryResponse.metadataHeaderValues.isNotEmpty() && !SubscriptionClientPolicyReader.canAdopt(meta.clientPolicy, retryPolicy)) {
+                        FieldLog.event("sub_compat_skip", "reason" to "policy")
+                        continue
+                    }
                     if (retryResponse.notModified || retryResponse.body.isNullOrBlank()) {
-                        Log.i(
-                            TAG,
-                            "attempt skipped id=$subscriptionId source=${attempt.endpointVariant} status=${retryResponse.statusCode} " +
-                                "reason=${if (retryResponse.notModified) "not-modified" else "empty-body"}"
-                        )
+                        FieldLog.event("sub_compat_skip", "reason" to if (retryResponse.notModified) "unchanged" else "empty")
                         continue
                     }
 
@@ -564,20 +616,11 @@ class RoomSubscriptionRepository(
                         )
                     }.onFailure { error ->
                         if (error is CancellationException) throw error
-                        Log.w(TAG, "compat retry parse failed source=${attempt.endpointVariant} type=${error::class.java.simpleName}")
+                        FieldLog.failure("sub_parse_error", error, "retry" to true)
                     }.getOrNull() ?: continue
                     if (retryResponse.metadataHeaderValues.isNotEmpty() && !isPolicyBodyValidated(retryParsed)) continue
-                    val retryQuality = buildParsedDataQuality(retryParsed)
-                    val bestQualityBefore = buildParsedDataQuality(bestParsedData)
+                    if (retryParsed.hasKrot && (!retryResponse.krotNegotiated || !isPolicyBodyValidated(retryParsed))) continue
                     val retryBodySignature = bodySignature(retryResponse.body.orEmpty())
-
-                    Log.i(
-                        TAG,
-                        "attempt parsed id=$subscriptionId source=${attempt.endpointVariant} status=${retryResponse.statusCode} " +
-                            "bodySig=$retryBodySignature rawLines=${retryParsed.parseResult.rawLineCount} " +
-                            "discovered=${retryParsed.parseResult.discoveredEntriesCount} connectable=${retryParsed.connectableProfiles.size} " +
-                            "markers=${retryParsed.markerEntriesCount} quality=${retryQuality.summary()}"
-                    )
 
                     val retryCompatibilityMode = when {
                         retryParsed.connectableProfiles.isNotEmpty() &&
@@ -629,11 +672,9 @@ class RoomSubscriptionRepository(
                         bestMode = retryCompatibilityMode
                         bestHeaderMeta = retryHeaderMeta
                         selectedBodySignature = retryBodySignature
-                        Log.i(
-                            TAG,
-                            "attempt selected id=$subscriptionId source=${attempt.endpointVariant} " +
-                                "oldQuality=${bestQualityBefore.summary()} newQuality=${retryQuality.summary()}"
-                        )
+                        FieldLog.event("sub_compat_selected", "mode" to attempt.clientMode,
+                            "connectable" to retryParsed.connectableProfiles.size, "krot" to retryParsed.hasKrot)
+                        if (retryParsed.hasKrot) break
                     }
                 }
 
@@ -670,12 +711,9 @@ class RoomSubscriptionRepository(
                 }
             }
 
-            Log.i(
-                TAG,
-                "selected response id=$subscriptionId selectedResponseSource=${selectedAttempt.endpointVariant} " +
-                    "selectedStatus=${response.statusCode} selectedConnectableCount=${parsedData.connectableProfiles.size} " +
-                    "selectedMarkerCount=${parsedData.markerEntriesCount} selectedBodySignature=$selectedBodySignature"
-            )
+            FieldLog.event("sub_response_selected", "mode" to selectedAttempt.clientMode, "status" to response.statusCode,
+                "connectable" to parsedData.connectableProfiles.size, "technical" to parsedData.technicalProfiles.size,
+                "krot" to parsedData.connectableProfiles.count { it.type == ProfileType.KROT })
 
             currentCoroutineContext().ensureActive()
             if (parsedData.visibleProfiles.isEmpty() &&
@@ -683,17 +721,29 @@ class RoomSubscriptionRepository(
                 throw initialFailure ?: IllegalArgumentException("Empty subscription response")
             }
             require(response.statusCode in 200..299) { "HTTP ${response.statusCode} при обновлении подписки." }
-            if (response.metadataHeaderValues.isNotEmpty()) {
+            if (response.metadataHeaderValues.isNotEmpty() || parsedData.hasKrot) {
                 require(isPolicyBodyValidated(parsedData)) { "Incomplete authoritative subscription body" }
             }
             fun validateSelectedPolicyFresh() {
                 if (response.metadataHeaderValues.isEmpty()) return
                 val fresh = incomingPolicy(response)
-                require(SubscriptionClientPolicyReader.canAdopt(meta.clientPolicy, fresh)) { "Expired or conflicting subscription metadata" }
-                require(fresh == selectedIncomingPolicy) { "Subscription metadata changed during validation" }
+                require(SubscriptionClientPolicyReader.canAdopt(meta.clientPolicy, fresh)) {
+                    FieldLog.event("sub_policy_reject", "reason" to "expired_or_conflict")
+                    "Expired or conflicting subscription metadata"
+                }
+                require(fresh == selectedIncomingPolicy) {
+                    FieldLog.event("sub_policy_reject", "reason" to "changed")
+                    "Subscription metadata changed during validation"
+                }
             }
             validateSelectedPolicyFresh()
             clientPolicy = SubscriptionClientPolicyReader.merge(meta.clientPolicy, selectedIncomingPolicy)
+            FieldLog.event("sub_policy_merge", "result" to when {
+                clientPolicy == null -> "absent"
+                selectedIncomingPolicy == null -> "retained"
+                clientPolicy == meta.clientPolicy -> "unchanged"
+                else -> "updated"
+            }, "protected" to clientPolicy?.endpointProtectionEnabled)
             val contentAcceptance = SubscriptionContentAcceptance.classify(
                 validatedDisplayBody = isDisplayBodyValidated(parsedData),
                 connectableProfilesCount = parsedData.connectableProfiles.size,
@@ -767,31 +817,20 @@ class RoomSubscriptionRepository(
                 duplicateCount = duplicateCount
             )
 
-            Log.i(
-                TAG,
-                "parse id=$subscriptionId format=${parsedData.parseResult.detectedFormat.name.lowercase(Locale.US)} " +
-                    "mode=$compatibilityMode clientMode=${persistedClientMode.wireValue} endpoint=${selectedAttempt.endpointVariant} " +
-                    "variant=${selectedAttempt.endpointVariant} retryWithHwid=$retryWithHwid " +
-                    "base64Detected=${parsedData.parseResult.base64Detected} " +
-                    "base64Decoded=${parsedData.parseResult.base64Decoded} rawLines=${parsedData.parseResult.rawLineCount} " +
-                    "skipped=${parsedData.parseResult.skippedLinesCount} found=${parsedData.parseResult.discoveredEntriesCount} " +
-                    "parsed=${parsedData.parseResult.validProfiles.size} markers=${parsedData.markerEntriesCount} " +
-                    "connectable=${connectableProfiles.size} invalid=${parsedData.parseResult.invalidEntriesCount} " +
-                    "filteredOut=$filteredOutCount duplicateCount=$duplicateCount"
-            )
-
-            Log.i(
-                TAG,
-                "parser handoff id=$subscriptionId bodySignature=$selectedBodySignature " +
-                    "lineCount=${parsedData.parseResult.rawLineCount} connectableBeforePersistence=${connectableProfiles.size}"
-            )
-
+            FieldLog.event("sub_parse", "format" to parsedData.parseResult.detectedFormat,
+                "found" to parsedData.parseResult.discoveredEntriesCount, "valid" to parsedData.parseResult.validProfiles.size,
+                "invalid" to parsedData.parseResult.invalidEntriesCount, "markers" to filteredOutCount,
+                "duplicates" to duplicateCount, "technical_only" to technicalOnly)
+            val applyStartNs = System.nanoTime()
             if (profilesToPersist.isNotEmpty()) {
                 var persistedProfilesAfterSave: List<VpnProfile> = emptyList()
+                var previousCount = 0
+                var selection = "none"
                 database.withTransaction {
                     validateSelectedPolicyFresh()
                     val existingProfilesBefore = profileDao.findBySubscriptionId(subscriptionId).map { it.toDomain() }
                     val existingIdsBefore = existingProfilesBefore.map { it.id }.toSet()
+                    previousCount = existingIdsBefore.size
                     updatedProfilesCount = profilesToPersist.count { existingIdsBefore.contains(it.id) }
                     insertedProfilesCount = (profilesToPersist.size - updatedProfilesCount).coerceAtLeast(0)
 
@@ -804,6 +843,12 @@ class RoomSubscriptionRepository(
                     val selectedProfile = source.lastSelectedProfileId
                         ?.takeIf { id -> profilesToPersist.any { it.id == id && it.isConnectable } }
                         ?: profilesToPersist.firstOrNull { it.isConnectable }?.id
+                    selection = when {
+                        selectedProfile == null -> "none"
+                        selectedProfile == source.lastSelectedProfileId -> "retained"
+                        source.lastSelectedProfileId == null -> "first"
+                        else -> "fallback"
+                    }
 
                     validateSelectedPolicyFresh()
                     subscriptionSourceDao.upsert(
@@ -863,19 +908,12 @@ class RoomSubscriptionRepository(
                     )
                     validateSelectedPolicyFresh()
                 }
-                Log.i(
-                    TAG,
-                    "persist id=$subscriptionId parsedProfilesCount=${parsedData.parseResult.validProfiles.size} " +
-                        "insertedProfilesCount=$insertedProfilesCount updatedProfilesCount=$updatedProfilesCount " +
-                        "filteredOutCount=$filteredOutCount duplicateCount=$duplicateCount persistedCount=$persistedCount"
-                )
-
-                if (persistedCount != profilesToPersist.size) {
-                    Log.w(
-                        TAG,
-                        "persist mismatch id=$subscriptionId connectable=${connectableProfiles.size} persisted=$persistedCount"
-                    )
-                }
+                FieldLog.event("sub_apply", "action" to "saved", "previous" to previousCount,
+                    "profiles" to persistedCount, "added" to insertedProfilesCount, "retained" to updatedProfilesCount,
+                    "removed" to (previousCount - updatedProfilesCount).coerceAtLeast(0),
+                    "selection" to selection, "mismatch" to (persistedCount != profilesToPersist.size),
+                    "krot" to persistedProfilesAfterSave.count { it.type == ProfileType.KROT },
+                    "elapsed_ms" to elapsedMs(applyStartNs))
             } else {
                 var clearedStaleMarkers = false
                 var shouldClearStaleMarkers = false
@@ -950,13 +988,8 @@ class RoomSubscriptionRepository(
                     )
                     validateSelectedPolicyFresh()
                 }
-                Log.i(
-                    TAG,
-                    "persist skipped id=$subscriptionId parsedProfilesCount=${parsedData.parseResult.validProfiles.size} " +
-                        "insertedProfilesCount=$insertedProfilesCount updatedProfilesCount=$updatedProfilesCount " +
-                        "filteredOutCount=$filteredOutCount duplicateCount=$duplicateCount persistedCount=$persistedCount " +
-                        "clearedStaleMarkers=$clearedStaleMarkers"
-                )
+                FieldLog.event("sub_apply", "action" to if (clearedStaleMarkers) "cleared_markers" else "retained",
+                    "profiles" to persistedCount, "elapsed_ms" to elapsedMs(applyStartNs))
             }
 
             SubscriptionRefreshResult(
@@ -978,12 +1011,11 @@ class RoomSubscriptionRepository(
                 throw error
             }
             val errorReason = safeRefreshError(error)
-            val failedDiagnostics = diagnostics.copy(shortError = errorReason)
-            val errorType = error::class.java.simpleName
-            Log.w(
-                TAG,
-                "refresh failed id=$subscriptionId type=$errorType reason=$errorReason"
-            )
+            val failedDiagnostics = if (error is SubscriptionAccessDenied) {
+                SubscriptionSyncDiagnostics(httpStatusCode = HttpURLConnection.HTTP_FORBIDDEN,
+                    selectedStatus = HttpURLConnection.HTTP_FORBIDDEN, shortError = errorReason)
+            } else diagnostics.copy(shortError = errorReason)
+            FieldLog.failure("sub_refresh_error", error, "previous" to source.profileCount)
             if (!requireValidatedImport) {
                 subscriptionSourceDao.upsert(
                     source.copy(
@@ -1029,7 +1061,8 @@ class RoomSubscriptionRepository(
                 status = SubscriptionSyncStatus.ERROR,
                 importedProfilesCount = source.profileCount,
                 invalidEntriesCount = 0,
-                message = buildErrorMessage(failedDiagnostics, errorReason)
+                message = if (error is SubscriptionAccessDenied) errorReason
+                    else buildErrorMessage(failedDiagnostics, errorReason)
             )
         }
     }
@@ -1042,8 +1075,16 @@ class RoomSubscriptionRepository(
         } else {
             all.filter { it.autoUpdateEnabled && isDueForAutoUpdate(it, now) }
         }
+        FieldLog.event("sub_batch_start", "trigger" to if (force) "manual" else "auto",
+            "enabled" to all.size, "due" to targets.size)
+        val startNs = System.nanoTime()
         return targets.map { source ->
             refreshSubscription(subscriptionId = source.id, force = force)
+        }.also { results ->
+            FieldLog.event("sub_batch_end", "total" to results.size,
+                "failed" to results.count { it.status == SubscriptionSyncStatus.ERROR },
+                "partial" to results.count { it.status == SubscriptionSyncStatus.PARTIAL },
+                "elapsed_ms" to elapsedMs(startNs))
         }
     }
 
@@ -1099,11 +1140,12 @@ class RoomSubscriptionRepository(
         importedAt: Long,
         existingProfiles: List<VpnProfile>
     ): ParsedSubscriptionData {
-        val bodyWithRoutingHeader = headerValue(headers, HAPP_ROUTING_HEADER)
-            ?.takeIf { it.startsWith("happ://routing/", ignoreCase = true) }
-            ?.let { routingLink -> "$routingLink\n$body" }
-            ?: body
-        val parseResult = parser.parse(bodyWithRoutingHeader)
+        val parsed = parser.parse(body)
+        val routingHeader = headerValue(headers, HAPP_ROUTING_HEADER)?.let(HappRoutingCompat::findFirstRoutingProfile)
+        val parseResult = if (routingHeader == null) parsed else parsed.copy(happRoutingProfile = routingHeader)
+        if (body.contains("nora1.", ignoreCase = true) || parsed.validProfiles.any { it.type == ProfileType.KROT }) {
+            require(parsed.invalidEntriesCount == 0 && parsed.validProfiles.isNotEmpty()) { "Incomplete KRot subscription" }
+        }
         val builtProfiles = buildChildProfiles(
             subscription = subscription,
             parseResult = parseResult,
@@ -1165,7 +1207,6 @@ class RoomSubscriptionRepository(
     }
 
     private fun shouldProbeAlternativeClientMode(
-        subscriptionId: String,
         parsedData: ParsedSubscriptionData,
         selectedAttempt: FetchAttempt
     ): Boolean {
@@ -1179,12 +1220,7 @@ class RoomSubscriptionRepository(
         }
         if (realityWithoutShortId <= 0) return false
 
-        Log.i(
-            TAG,
-            "SHORTID TRACE probe-needed id=$subscriptionId source=${selectedAttempt.endpointVariant} " +
-                "mode=${selectedAttempt.clientMode.wireValue} connectable=${parsedData.connectableProfiles.size} " +
-                "realityMissingShortId=$realityWithoutShortId"
-        )
+        FieldLog.event("sub_compat_incomplete", "count" to realityWithoutShortId)
         return true
     }
 
@@ -1773,7 +1809,14 @@ class RoomSubscriptionRepository(
         }
     }
 
+    private class SubscriptionAccessDenied(val deviceLimit: Boolean) : IllegalStateException()
+
     private fun safeRefreshError(error: Throwable): String = when (error) {
+        is SubscriptionAccessDenied -> if (error.deviceLimit) {
+            "Достигнут лимит устройств. Освободите место в подписке и повторите обновление."
+        } else {
+            "Сервер отклонил обновление подписки (HTTP 403). Проверьте ссылку и доступ устройства."
+        }
         is java.net.SocketTimeoutException -> "Сервер подписки не ответил вовремя"
         is java.net.UnknownHostException -> "Не удалось найти сервер подписки"
         is java.io.IOException -> "Не удалось загрузить подписку"
@@ -1822,11 +1865,31 @@ class RoomSubscriptionRepository(
         return runCatching { URL(url).host.removePrefix("www.") }.getOrDefault("subscription")
     }
 
+    private fun isNoraSubscription(value: String): Boolean {
+        val url = URL(value)
+        return url.protocol.equals("https", true) && url.userInfo == null && (url.port == -1 || url.port == 443) &&
+            url.host.lowercase(Locale.ROOT) in NORA_SUBSCRIPTION_HOSTS
+    }
+
     private fun buildInitialFetchAttempt(
         sourceUrl: String,
         mode: SubscriptionClientMode,
         compatibilityHwid: String?
     ): FetchAttempt {
+        // Old AUTO imports may have persisted the Happ compatibility mode.
+        // Keep the original URL (including suffix and query) and existing HWID.
+        if (isNoraSubscription(sourceUrl)) {
+            require(!compatibilityHwid.isNullOrBlank()) { "Device identity unavailable" }
+            return FetchAttempt(
+                endpointUrl = sourceUrl,
+                endpointVariant = "base-hwid",
+                clientMode = SubscriptionClientMode.MARZBAN_HWID,
+                clientType = null,
+                userAgent = USER_AGENT,
+                useHwidHeaders = true,
+                hwid = compatibilityHwid
+            )
+        }
         return when (mode) {
             SubscriptionClientMode.GENERIC,
             SubscriptionClientMode.AUTO -> FetchAttempt(
@@ -1867,8 +1930,7 @@ class RoomSubscriptionRepository(
     private fun buildCompatibilityRetryAttempts(
         sourceUrl: String,
         compatibilityHwid: String?,
-        configuredMode: SubscriptionClientMode,
-        currentAttempt: FetchAttempt
+        completedAttempt: FetchAttempt?
     ): List<FetchAttempt> {
         if (compatibilityHwid.isNullOrBlank()) return emptyList()
 
@@ -1907,24 +1969,12 @@ class RoomSubscriptionRepository(
             )
         }
 
-        if (configuredMode == SubscriptionClientMode.HAPP &&
-            !happEndpoint.isNullOrBlank() &&
-            !happEndpoint.equals(sourceUrl, ignoreCase = true)
-        ) {
-            attempts += FetchAttempt(
-                endpointUrl = sourceUrl,
-                endpointVariant = "retry-fallback-base-hwid",
-                clientMode = SubscriptionClientMode.MARZBAN_HWID,
-                clientType = null,
-                userAgent = USER_AGENT,
-                useHwidHeaders = true,
-                hwid = compatibilityHwid
-            )
-        }
-
-        return attempts
-            .distinctBy { "${it.endpointUrl}|${it.clientType}|${it.useHwidHeaders}|${it.userAgent}" }
-            .filterNot { it == currentAttempt }
+        // Only the diagnostic label differs between "base-hwid" and
+        // "retry-base-hwid". Keep exact URL, client type/mode (capabilities),
+        // user agent and HWID header/value as part of request identity.
+        val seen = mutableSetOf<FetchAttempt>()
+        completedAttempt?.let { seen.add(it.copy(endpointVariant = "")) }
+        return attempts.filter { seen.add(it.copy(endpointVariant = "")) }
     }
 
     private fun buildClientTypeEndpoint(sourceUrl: String, clientType: String): String? {
@@ -1962,6 +2012,38 @@ class RoomSubscriptionRepository(
         etag: String?,
         lastModified: String?,
         useConditionalCache: Boolean
+    ): SubscriptionHttpResponse {
+        val startNs = System.nanoTime()
+        FieldLog.event("sub_http_start", "mode" to attempt.clientMode, "conditional" to useConditionalCache)
+        return try {
+            readSubscriptionResponse(attempt, etag, lastModified, useConditionalCache).also {
+                FieldLog.event("sub_http_end", "status" to it.statusCode, "bytes" to it.bodyLength,
+                    "unchanged" to it.notModified, "krot" to it.krotNegotiated, "elapsed_ms" to elapsedMs(startNs))
+            }
+        } catch (error: Throwable) {
+            if (error is CancellationException) {
+                FieldLog.event("sub_http_cancelled", "elapsed_ms" to elapsedMs(startNs))
+            } else {
+                val category = when (error) {
+                    is java.net.SocketTimeoutException -> "timeout"
+                    is java.net.UnknownHostException -> "dns"
+                    is javax.net.ssl.SSLException -> "tls"
+                    is java.net.ConnectException -> "connect"
+                    is java.io.IOException -> "io"
+                    is IllegalArgumentException -> "validation"
+                    else -> "response"
+                }
+                FieldLog.failure("sub_http_error", error, "category" to category, "elapsed_ms" to elapsedMs(startNs))
+            }
+            throw error
+        }
+    }
+
+    private suspend fun readSubscriptionResponse(
+        attempt: FetchAttempt,
+        etag: String?,
+        lastModified: String?,
+        useConditionalCache: Boolean
     ): SubscriptionHttpResponse = withContext(Dispatchers.IO) {
         var requestUrl = URL(attempt.endpointUrl)
         val initialUrl = requestUrl
@@ -1973,6 +2055,8 @@ class RoomSubscriptionRepository(
             val remainingMs = ((deadline - System.nanoTime()) / 1_000_000).toInt()
             require(remainingMs > 0) { "Subscription request deadline exceeded" }
             val sameOrigin = trustedOriginChain && sameOrigin(initialUrl, requestUrl)
+            val krotNegotiated = sameOrigin && requestUrl.protocol.equals("https", true) &&
+                attempt.clientMode != SubscriptionClientMode.HAPP
             val connection = httpConnectionFactory(requestUrl).apply {
                 requestMethod = "GET"
                 connectTimeout = minOf(HTTP_TIMEOUT_MS, remainingMs)
@@ -1985,7 +2069,9 @@ class RoomSubscriptionRepository(
                     setRequestProperty(X_DEVICE_OS_HEADER, resolveDeviceOsHeader())
                     setRequestProperty(DEVICE_MODEL_HEADER, resolveDeviceModelHeader())
                     setRequestProperty(X_DEVICE_MODEL_HEADER, resolveDeviceModelHeader())
-                    SubscriptionClientPolicyReader.requestHeaders.forEach { (name, value) -> setRequestProperty(name, value) }
+                    SubscriptionClientPolicyReader.requestHeaders.forEach { (name, value) ->
+                        setRequestProperty(name, if (!krotNegotiated && name == "X-Nora-Capabilities") "display-v1" else value)
+                    }
                     if (attempt.useHwidHeaders && !attempt.hwid.isNullOrBlank()) setRequestProperty(HWID_HEADER, attempt.hwid)
                     if (useConditionalCache && !etag.isNullOrBlank()) setRequestProperty("If-None-Match", etag)
                     if (useConditionalCache && !lastModified.isNullOrBlank()) setRequestProperty("If-Modified-Since", lastModified)
@@ -1994,13 +2080,31 @@ class RoomSubscriptionRepository(
             try {
                 val statusCode = connection.responseCode
                 currentCoroutineContext().ensureActive()
+                FieldLog.event("sub_http_status", "status" to statusCode, "redirects" to redirects,
+                    "trusted" to sameOrigin, "krot" to krotNegotiated)
                 if (statusCode in setOf(301, 302, 303, 307, 308)) {
-                    require(redirects++ < 5) { "Too many subscription redirects" }
-                    val location = connection.getHeaderField("Location") ?: error("Subscription redirect missing location")
+                    require(redirects++ < 5) {
+                        FieldLog.event("sub_redirect_blocked", "reason" to "limit")
+                        "Too many subscription redirects"
+                    }
+                    val location = connection.getHeaderField("Location") ?: run {
+                        FieldLog.event("sub_redirect_blocked", "reason" to "missing_location")
+                        error("Subscription redirect missing location")
+                    }
                     val next = URL(requestUrl, location)
                     SubscriptionUrlValidator.validate(next.toString())
-                    require(!(requestUrl.protocol.equals("https", true) && next.protocol.equals("http", true))) { "Subscription HTTPS downgrade is forbidden" }
-                    if (!sameOrigin(initialUrl, next)) trustedOriginChain = false
+                    require(!(requestUrl.protocol.equals("https", true) && next.protocol.equals("http", true))) {
+                        FieldLog.event("sub_redirect_blocked", "reason" to "downgrade")
+                        "Subscription HTTPS downgrade is forbidden"
+                    }
+                    if (!sameOrigin(initialUrl, next)) {
+                        require(!isNoraSubscription(attempt.endpointUrl)) {
+                            FieldLog.event("sub_redirect_blocked", "reason" to "origin")
+                            "Unexpected NORA subscription redirect"
+                        }
+                        trustedOriginChain = false
+                    }
+                    FieldLog.event("sub_redirect_follow", "hop" to redirects, "trusted" to trustedOriginChain)
                     requestUrl = next
                     continue
                 }
@@ -2011,7 +2115,7 @@ class RoomSubscriptionRepository(
                 fun response(body: String?, size: Int, notModified: Boolean = false) = SubscriptionHttpResponse(
                     statusCode, body, size, connection.contentType, headers, summarizeHeaders(headers),
                     null, connection.getHeaderField("ETag"), connection.getHeaderField("Last-Modified"), notModified,
-                    requestUrl.toString(), if (sameOrigin) metadataValues else emptyList()
+                    requestUrl.toString(), if (sameOrigin) metadataValues else emptyList(), krotNegotiated, redirects
                 )
                 if (statusCode == HttpURLConnection.HTTP_NOT_MODIFIED) return@withContext response(null, 0, true)
                 if (statusCode in 200..299) {
@@ -2025,12 +2129,21 @@ class RoomSubscriptionRepository(
                     }
                     return@withContext response(decodeBody(bytes, connection.contentType), bytes.size)
                 }
+                // A denied official subscription is never a fallback profile.
+                // X-Hwid-Limit alone only describes support for device limits.
+                if (statusCode == HttpURLConnection.HTTP_FORBIDDEN && sameOrigin && isNoraSubscription(attempt.endpointUrl)) {
+                    val deviceLimit = headerValue(headers, HWID_MAX_DEVICES_HEADER).equals("true", true)
+                    FieldLog.event("sub_http_denied", "status" to statusCode, "limited" to deviceLimit,
+                        "unsupported" to headerValue(headers, HWID_NOT_SUPPORTED_HEADER).equals("true", true))
+                    throw SubscriptionAccessDenied(deviceLimit)
+                }
                 val bytes = connection.errorStream?.use {
                     readResponseBytes(it, connection.getHeaderField("Content-Encoding"), deadline)
                 } ?: byteArrayOf()
                 val unsupported = headerValue(headers, HWID_NOT_SUPPORTED_HEADER).equals("true", true)
                 val limited = headerValue(headers, HWID_ACTIVE_HEADER).equals("true", true) &&
                     headerValue(headers, HWID_LIMIT_HEADER).equals("true", true)
+                FieldLog.event("sub_http_denied", "status" to statusCode, "unsupported" to unsupported, "limited" to limited)
                 if (unsupported || limited) return@withContext response(decodeBody(bytes, connection.contentType), bytes.size)
                 error("HTTP $statusCode при обновлении подписки.")
             } finally {
@@ -2132,6 +2245,9 @@ class RoomSubscriptionRepository(
 
         return masked.take(BODY_PREVIEW_LIMIT)
     }
+
+    private val ParsedSubscriptionData.hasKrot: Boolean
+        get() = connectableProfiles.any { it.type == ProfileType.KROT }
 
     private data class ParsedSubscriptionData(
         val parseResult: SubscriptionParseResult,
@@ -2253,18 +2369,21 @@ class RoomSubscriptionRepository(
         val lastModified: String?,
         val notModified: Boolean,
         val finalUrl: String,
-        val metadataHeaderValues: List<String>
+        val metadataHeaderValues: List<String>,
+        val krotNegotiated: Boolean = false,
+        val redirectCount: Int = 0
     )
 
     private companion object {
         private val refreshLocks = ConcurrentHashMap<String, Mutex>()
         private val importLocks = ConcurrentHashMap<String, Mutex>()
-        private const val TAG = "SubscriptionRepo"
+        private fun elapsedMs(startNs: Long): Long = (System.nanoTime() - startNs) / 1_000_000L
         private const val BOM = "\uFEFF"
         private const val DEFAULT_UPDATE_INTERVAL_MINUTES: Int = 60
         private const val MIN_UPDATE_INTERVAL_MINUTES: Int = 15
         private const val MAX_UPDATE_INTERVAL_MINUTES: Int = 24 * 60
         private const val HTTP_TIMEOUT_MS: Int = 12_000
+        private val NORA_SUBSCRIPTION_HOSTS = setOf("nora.rest")
         private const val USER_AGENT: String = "PrivateVPN-Android/1.0"
         private const val HAPP_USER_AGENT: String = "Happ/1.0"
         private const val HAPP_CLIENT_TYPE: String = "happ"
@@ -2283,6 +2402,7 @@ class RoomSubscriptionRepository(
         private const val X_DEVICE_MODEL_HEADER: String = "x-device-model"
         private const val HWID_ACTIVE_HEADER: String = "X-Hwid-Active"
         private const val HWID_LIMIT_HEADER: String = "X-Hwid-Limit"
+        private const val HWID_MAX_DEVICES_HEADER: String = "X-Hwid-Max-Devices-Reached"
         private const val HWID_NOT_SUPPORTED_HEADER: String = "X-Hwid-Not-Supported"
         private const val HAPP_ROUTING_HEADER: String = "routing"
         private const val ZERO_UUID: String = "00000000-0000-0000-0000-000000000000"

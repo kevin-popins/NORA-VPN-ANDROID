@@ -1,5 +1,6 @@
 package com.privatevpn.app.core.backend.xray
 
+import com.privatevpn.app.core.log.FieldLog
 import java.io.File
 
 class XrayBackendLauncher {
@@ -24,18 +25,24 @@ class XrayBackendLauncher {
         )
 
         var lastError: Throwable? = null
-        for (command in commands) {
+        for ((index, command) in commands.withIndex()) {
+            val startedAt = System.nanoTime()
             val attempt = runCatching {
                 buildProcessBuilder(
                     command = command,
                     workingDirectory = workingDirectory
                 ).start()
             }.onFailure { error ->
+                FieldLog.failure("xray_spawn_failed", error, "attempt" to index + 1)
                 lastError = error
             }.getOrNull() ?: continue
 
             Thread.sleep(BACKEND_START_GRACE_MS)
             if (attempt.isAlive) {
+                FieldLog.event(
+                    "xray_engine_started", "attempt" to index + 1,
+                    "elapsed_ms" to (System.nanoTime() - startedAt) / 1_000_000L
+                )
                 return LaunchResult(
                     process = attempt,
                     command = command
@@ -43,6 +50,11 @@ class XrayBackendLauncher {
             }
 
             val output = readProcessOutput(attempt)
+            FieldLog.event(
+                "xray_early_exit", "attempt" to index + 1, "exit_code" to attempt.exitValue(),
+                "reason" to startupCategory(output),
+                "elapsed_ms" to (System.nanoTime() - startedAt) / 1_000_000L
+            )
             val summarizedOutput = summarizeProcessOutput(output)
             lastError = IllegalStateException(
                 "Xray завершился сразу после старта. Команда: ${command.joinToString(" ")}. " +
@@ -77,6 +89,20 @@ class XrayBackendLauncher {
                 }
             }
         }.getOrDefault("")
+    }
+
+    // Only fixed classifications leave this process. Never log matched text.
+    private fun startupCategory(output: String): String = when {
+        output.isBlank() -> "no_output"
+        output.contains("address already in use", ignoreCase = true) -> "port_busy"
+        output.contains("permission denied", ignoreCase = true) -> "permission"
+        output.contains("cannot assign requested address", ignoreCase = true) -> "bind_address"
+        output.contains("failed to listen", ignoreCase = true) -> "listen"
+        output.contains("geoip.dat", ignoreCase = true) -> "geoip"
+        output.contains("geosite.dat", ignoreCase = true) -> "geosite"
+        output.contains("failed to load config", ignoreCase = true) -> "config"
+        output.contains("failed to build", ignoreCase = true) -> "build"
+        else -> "unknown"
     }
 
     private fun summarizeProcessOutput(rawOutput: String): String {

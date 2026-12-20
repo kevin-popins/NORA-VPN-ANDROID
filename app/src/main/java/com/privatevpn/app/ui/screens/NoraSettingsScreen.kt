@@ -22,12 +22,17 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.privatevpn.app.R
+import com.privatevpn.app.core.log.InstalledVersion
 import com.privatevpn.app.settings.SettingsState
 import com.privatevpn.app.settings.SocksSettings
 import com.privatevpn.app.ui.NotificationPermissionUiState
@@ -47,6 +52,8 @@ fun NoraSettingsScreen(
     onRequestNotifications: () -> Unit,
     onSaveSocks: (SocksSettings) -> Unit
 ) {
+    val context = LocalContext.current
+    val version = remember(context) { InstalledVersion.read(context) }
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -55,12 +62,12 @@ fun NoraSettingsScreen(
         item {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text("Настройки", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-                Text("Управление маршрутизацией и локальными инструментами", style = MaterialTheme.typography.bodyMedium, color = NoraMuted)
+                Text(stringResource(R.string.settings_version, version.name), style = MaterialTheme.typography.bodyMedium, color = NoraMuted)
             }
         }
         item { SectionCaption("УПРАВЛЕНИЕ VPN") }
         item { SettingsAction(Icons.Default.Security, "Раздельное туннелирование", "Выберите приложения для VPN", onOpenPrivateSession) }
-        item { SettingsAction(Icons.Default.Terminal, "Логи", "События и диагностика подключения", onOpenLogs) }
+        item { SettingsAction(Icons.Default.Terminal, stringResource(R.string.nav_logs), "События и диагностика подключения", onOpenLogs) }
         item { SettingsAction(Icons.Default.Dns, "DNS", "Серверы и режим разрешения имён", onOpenDns) }
         item { SectionCaption("СИСТЕМА") }
         item {

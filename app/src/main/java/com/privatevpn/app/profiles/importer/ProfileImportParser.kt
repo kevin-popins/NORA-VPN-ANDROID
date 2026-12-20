@@ -36,7 +36,7 @@ class ProfileImportParser {
         val dnsFallbackApplied = spec.tunnel.dns.isEmpty()
 
         return ImportedProfileDraft(
-            displayName = "KRot ${spec.server.host}:${spec.server.port}",
+            displayName = spec.displayName ?: "KRot ${spec.server.host}:${spec.server.port}",
             type = ProfileType.KROT,
             sourceRaw = input,
             normalizedJson = spec.normalizedJson,

@@ -21,7 +21,7 @@ class GuardedTunRelay(
 ) : AutoCloseable {
     data class Counters(val admittedPackets: Long, val deniedPackets: Long)
 
-    private val endpoints = createEndpoints()
+    private val endpoints = createPacketEndpoints()
     private val relayEndpoint = endpoints.first
     private val nativeEndpoint = endpoints.second
     private val started = AtomicBoolean(false)
@@ -160,33 +160,33 @@ class GuardedTunRelay(
         const val MAX_PACKET_SIZE = 65_575
         const val POLL_TIMEOUT_MS = 150
         const val STOP_TIMEOUT_MS = 1_000L
+    }
+}
 
-        fun createEndpoints(): Pair<ParcelFileDescriptor, ParcelFileDescriptor> {
-            val first = FileDescriptor()
-            val second = FileDescriptor()
-            Os.socketpair(
-                OsConstants.AF_UNIX,
-                OsConstants.SOCK_DGRAM or OsConstants.SOCK_NONBLOCK or OsConstants.SOCK_CLOEXEC,
-                0,
-                first,
-                second
-            )
-            var firstCopy: ParcelFileDescriptor? = null
-            try {
-                val copiedFirst = ParcelFileDescriptor.dup(first)
-                firstCopy = copiedFirst
-                val secondCopy = ParcelFileDescriptor.dup(second)
-                return copiedFirst to secondCopy
-            } catch (error: Throwable) {
-                firstCopy?.close()
-                throw error
-            } finally {
-                try {
-                    Os.close(first)
-                } finally {
-                    Os.close(second)
-                }
-            }
+internal fun createPacketEndpoints(): Pair<ParcelFileDescriptor, ParcelFileDescriptor> {
+    val first = FileDescriptor()
+    val second = FileDescriptor()
+    Os.socketpair(
+        OsConstants.AF_UNIX,
+        OsConstants.SOCK_DGRAM or OsConstants.SOCK_NONBLOCK or OsConstants.SOCK_CLOEXEC,
+        0,
+        first,
+        second
+    )
+    var firstCopy: ParcelFileDescriptor? = null
+    try {
+        val copiedFirst = ParcelFileDescriptor.dup(first)
+        firstCopy = copiedFirst
+        val secondCopy = ParcelFileDescriptor.dup(second)
+        return copiedFirst to secondCopy
+    } catch (error: Throwable) {
+        firstCopy?.close()
+        throw error
+    } finally {
+        try {
+            Os.close(first)
+        } finally {
+            Os.close(second)
         }
     }
 }

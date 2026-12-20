@@ -8,7 +8,8 @@
     <string name="nav_traffic">Трафик</string>
     <string name="nav_private_session">Раздельное туннелирование</string>
     <string name="nav_private_session_short">Трафик</string>
-    <string name="nav_logs">Логи</string>
+    <string name="nav_logs">Журнал</string>
+    <string name="settings_version">Версия %1$s</string>
     <string name="nav_dns">DNS</string>
     <string name="nav_settings">Настройки</string>
 
@@ -50,7 +51,7 @@
     <string name="button_profiles">Профили</string>
     <string name="button_private_session">Раздельное туннелирование</string>
     <string name="button_open_settings">Открыть настройки</string>
-    <string name="button_open_logs">Открыть логи</string>
+    <string name="button_open_logs">Открыть журнал</string>
     <string name="button_open_dns">Открыть DNS</string>
 
     <string name="profiles_title">Servers</string>
@@ -220,7 +221,7 @@
     <string name="session_lockdown_on">включено</string>
     <string name="session_lockdown_off">выключено</string>
 
-    <string name="logs_title">Журнал событий</string>
+    <string name="logs_title">Журнал</string>
     <string name="logs_empty">События пока отсутствуют</string>
     <string name="log_level_info">Инфо</string>
     <string name="log_level_error">Ошибка</string>
@@ -250,8 +251,8 @@
     <string name="settings_block_notifications">Уведомления и шторка</string>
     <string name="settings_block_tools">Инструменты</string>
     <string name="settings_autoconnect">Автоподключение при запуске</string>
-    <string name="settings_verbose_logs">Подробные логи</string>
-    <string name="settings_open_logs">Перейти в Логи</string>
+    <string name="settings_verbose_logs">Подробный журнал</string>
+    <string name="settings_open_logs">Открыть журнал</string>
     <string name="settings_open_dns">Перейти в DNS</string>
     <string name="settings_socks_title">localhost SOCKS</string>
     <string name="settings_socks_description">Пользовательский SOCKS5-режим: bind только на 127.0.0.1. Требуется логин и пароль. Внутренний data plane порт VPN не является пользовательским SOCKS.</string>

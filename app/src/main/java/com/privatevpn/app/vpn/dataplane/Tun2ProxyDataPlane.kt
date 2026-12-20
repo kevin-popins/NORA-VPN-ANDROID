@@ -1,30 +1,33 @@
 package com.privatevpn.app.vpn.dataplane
 
+import com.privatevpn.app.core.log.FieldLog
+import android.content.Context
 import android.os.ParcelFileDescriptor
-import com.github.shadowsocks.bg.Tun2proxy
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.AtomicBoolean
 
-class Tun2ProxyDataPlane(
+class Tun2ProxyDataPlane internal constructor(
+    private val workerFactory: ((Int) -> Unit) -> NativeWorker,
+    private val stopPolicy: NativeStopPolicy,
     private val log: (String) -> Unit
 ) {
-    private val lock = Any()
+    constructor(context: Context, log: (String) -> Unit) : this(
+        { onExit -> NativeTunnelProcess(context, onExit) }, NativeStopPolicy(), log
+    )
 
     private class Session(
-        val relay: GuardedTunRelay?,
-        val borrowedTun: ParcelFileDescriptor,
+        val owner: Tun2ProxyDataPlane,
+        val tun: ParcelFileDescriptor,
+        val mode: String,
         val onFailure: (Throwable) -> Unit
     ) {
-        val stopping = AtomicBoolean(false)
-        val failureReported = AtomicBoolean(false)
-        @Volatile var worker: Thread? = null
-        @Volatile var lastExitCode: Int? = null
+        val stopping = AtomicBoolean()
+        val failureReported = AtomicBoolean()
+        var relay: GuardedTunRelay? = null
+        var worker: NativeWorker? = null
+        var accepted = false
     }
-
-    private data class NativeOwner(val manager: Tun2ProxyDataPlane, val session: Session)
-
-    @Volatile private var session: Session? = null
 
     fun start(
         socksHost: String,
@@ -36,197 +39,134 @@ class Tun2ProxyDataPlane(
         packetPolicy: TunPacketPolicy? = null,
         onFailure: (Throwable) -> Unit = {}
     ): Result<Unit> {
-        synchronized(GLOBAL_LOCK) {
-            val owner = nativeOwner
-            if (owner != null) {
-                if (owner.session.worker?.isAlive == true) {
-                    return Result.failure(IllegalStateException("tun2proxy уже запущен или ещё останавливается"))
+        require(socksPort in 1..65535)
+        require(socksUsername.isNotBlank() && socksPassword.isNotBlank())
+        fun encode(value: String) = URLEncoder.encode(value, StandardCharsets.UTF_8.name()).replace("+", "%20")
+        val proxy = "socks5://${encode(socksUsername)}:${encode(socksPassword)}@$socksHost:$socksPort"
+        return startNative(proxy, tunFd, mtu, packetPolicy, onFailure)
+    }
+
+    /** Only for a private socketpair carrying post-admission, explicitly direct packets. */
+    internal fun startDirect(fd: Int, mtu: Int, onFailure: (Throwable) -> Unit): Result<Unit> =
+        startNative("none", fd, mtu, null, onFailure)
+
+    private fun startNative(
+        proxyUrl: String,
+        tunFd: Int,
+        mtu: Int,
+        packetPolicy: TunPacketPolicy?,
+        onFailure: (Throwable) -> Unit
+    ): Result<Unit> = synchronized(lock) {
+        val mode = if (proxyUrl == "none") "direct" else "socks"
+        val startedAt = System.nanoTime()
+        var stage = "admission"
+        FieldLog.event("dataplane_start", "mode" to mode, "guarded" to (packetPolicy != null), "mtu" to mtu)
+        runCatching {
+            require(tunFd >= 0 && mtu in 1..65535)
+            active?.let { previous ->
+                check(previous.stopping.get() || previous.worker?.terminated == true || previous.failureReported.get()) {
+                    "tun2proxy уже запущен"
                 }
-                // A stopped/destroyed service may never get another cleanup turn. A future
-                // manager can reap its dead worker's resources before claiming the native API.
-                synchronized(owner.manager.lock) {
-                    runCatching { owner.manager.releaseSession(owner.session) }
-                        .onFailure { return Result.failure(it) }
-                    if (owner.manager.session === owner.session) owner.manager.session = null
-                }
+                check(previous.owner.stopSession(previous)) { "tun2proxy ещё останавливается" }
             }
-            synchronized(lock) {
-                val previous = session
-                if (previous != null) {
-                    if (previous.worker?.isAlive == true) {
-                        return Result.failure(IllegalStateException("tun2proxy уже запущен или ещё останавливается"))
-                    }
-                    runCatching { releaseSession(previous) }.onFailure { return Result.failure(it) }
-                    session = null
-                }
 
-                require(socksPort in 1..65535) { "Некорректный порт data plane SOCKS" }
-                require(socksUsername.isNotBlank() && socksPassword.isNotBlank()) {
-                    "Для data plane SOCKS обязательны логин и пароль"
+            stage = "tun"
+            val session = Session(this, ParcelFileDescriptor.fromFd(tunFd), mode, onFailure)
+            active = session
+            try {
+                stage = "relay"
+                session.relay = packetPolicy?.let { policy ->
+                    GuardedTunRelay(session.tun.fileDescriptor, policy) { error -> reportFailure(session, error) }
                 }
-                require(tunFd >= 0 && mtu in 1..65535) { "Некорректные параметры TUN" }
-
-                val proxyUrl = buildProxyUrl(
-                    host = socksHost,
-                    port = socksPort,
-                    username = socksUsername,
-                    password = socksPassword
+                val worker = workerFactory { code ->
+                    reportFailure(session, IllegalStateException("Native engine exited ($code)"))
+                }
+                session.worker = worker
+                session.relay?.start()
+                stage = "native_start"
+                worker.start(session.relay?.nativeFd ?: session.tun.fd, proxyUrl, mtu)
+                // JNI installs its process-local cancellation token during startup.
+                stage = "native_check"
+                worker.awaitSignal(350)
+                check(!worker.terminated && !session.failureReported.get() && session.relay?.isRunning() != false) {
+                    "Native engine exited during startup"
+                }
+                session.accepted = true
+                FieldLog.event(
+                    "dataplane_ready", "mode" to mode,
+                    "elapsed_ms" to (System.nanoTime() - startedAt) / 1_000_000L
                 )
-
-                var newSession: Session? = null
-                return runCatching {
-                    // Keep an independently owned descriptor until native code actually returns,
-                    // including when the service is destroyed during a slow native shutdown.
-                    // Guarded mode gives native only the socketpair, never the real TUN.
-                    val borrowedTun = ParcelFileDescriptor.fromFd(tunFd)
-                    val relay = try {
-                        if (packetPolicy != null) {
-                            GuardedTunRelay(borrowedTun.fileDescriptor, packetPolicy) { error ->
-                                newSession?.let { reportFailure(it, error) }
-                            }
-                        } else null
-                    } catch (error: Throwable) {
-                        borrowedTun.close()
-                        throw error
-                    }
-                    val active = Session(relay, borrowedTun, onFailure)
-                    newSession = active
-                    session = active
-                    nativeOwner = NativeOwner(this, active)
-                    val thread = Thread {
-                        val code = runCatching {
-                            Tun2proxy.run(
-                                proxyUrl,
-                                relay?.nativeFd ?: borrowedTun.fd,
-                                false,
-                                mtu.toChar(),
-                                Tun2proxy.VERBOSITY_INFO,
-                                Tun2proxy.DNS_VIRTUAL
-                            )
-                        }.getOrElse { error ->
-                            reportFailure(active, error)
-                            -1
-                        }
-                        active.lastExitCode = code
-                        relay?.stopAdmission()
-                        safeLog("tun2proxy завершён, код $code")
-                        if (!active.stopping.get()) {
-                            reportFailure(active, IllegalStateException("tun2proxy неожиданно завершён (код $code)"))
-                        }
-                    }.apply {
-                        name = "privatevpn-tun2proxy"
-                        isDaemon = true
-                    }
-                    active.worker = thread
-                    relay?.start()
-                    thread.start()
-                    Thread.sleep(350)
-                    if (!thread.isAlive || (relay != null && !relay.isRunning())) {
-                        throw IllegalStateException(
-                            "Data plane завершился сразу после старта (код ${active.lastExitCode ?: -1})"
-                        )
-                    }
-                    safeLog("tun2proxy запущен: proxy=$socksHost:$socksPort, packetGuard=${relay != null}")
-                }.onFailure {
-                    newSession?.let { failed ->
-                        failed.stopping.set(true)
-                        stopSession(failed)
-                    }
-                }
+                safeLog("tun2proxy started, guarded=${packetPolicy != null}")
+            } catch (error: Throwable) {
+                stopSession(session)
+                throw error
             }
+        }.onFailure {
+            FieldLog.event("dataplane_start_failed", "mode" to mode, "stage" to stage)
         }
     }
 
     fun isRunning(): Boolean = synchronized(lock) {
-        val active = session ?: return@synchronized false
-        !active.stopping.get() && active.worker?.isAlive == true &&
-            (active.relay == null || active.relay.isRunning())
+        val session = active ?: return@synchronized false
+        session.owner === this && session.accepted && !session.stopping.get() &&
+            !session.failureReported.get() && session.worker?.terminated == false && session.relay?.isRunning() != false
     }
 
-    fun packetGuardCounters(): GuardedTunRelay.Counters? = session?.relay?.counters()
-
-    fun stop() {
-        synchronized(GLOBAL_LOCK) {
-            synchronized(lock) {
-                val active = session ?: return
-                active.stopping.set(true)
-                stopSession(active)
-            }
-        }
+    fun packetGuardCounters(): GuardedTunRelay.Counters? = synchronized(lock) {
+        active?.takeIf { it.owner === this }?.relay?.counters()
     }
 
-    /** Both ownership locks are held; the native worker needs neither lock to return. */
-    private fun stopSession(active: Session) {
-        active.relay?.stopAdmission()
-        val worker = active.worker
-        if (worker?.isAlive == true) {
-            if (nativeOwner?.manager !== this || nativeOwner?.session !== active) {
-                safeLog("Остановка чужого tun2proxy runtime заблокирована")
-                return
-            }
-            runCatching { Tun2proxy.stop() }.onFailure {
-                safeLog("Не удалось запросить остановку tun2proxy")
-            }
-            if (worker !== Thread.currentThread()) {
-                runCatching { worker.join(STOP_TIMEOUT_MS) }
-            }
-        }
-        if (worker?.isAlive == true) {
-            // Retain Session and both socketpair descriptors. A new start must not race an old
-            // native runtime or hand a recycled descriptor to code that is still running.
-            safeLog("tun2proxy ещё останавливается; повторный запуск заблокирован")
-            return
-        }
-        runCatching { releaseSession(active) }.onSuccess {
-            if (session === active) session = null
-        }.onFailure {
-            safeLog("Packet relay ещё останавливается; дескрипторы сохранены")
-        }
+    fun stop(): Boolean = synchronized(lock) {
+        val session = active ?: return@synchronized true
+        session.owner !== this || stopSession(session)
     }
 
-    private fun releaseSession(active: Session) {
-        active.relay?.close()
-        active.borrowedTun.close()
-        active.relay?.counters()?.let {
-            safeLog("Packet guard: admitted=${it.admittedPackets}, denied=${it.deniedPackets}")
+    /** All mutable ownership is protected by one lock. Binder callbacks only
+     * post failures and signal waiters. They never need this lock to exit. */
+    private fun stopSession(session: Session): Boolean {
+        if (active !== session || session.owner !== this) return false
+        session.stopping.set(true)
+        session.relay?.stopAdmission()
+        val worker = session.worker
+        if (worker != null && !stopPolicy.stop(worker, ::safeLog)) {
+            safeLog("Native retirement awaiting confirmation")
+            return false
         }
-        if (nativeOwner?.manager === this && nativeOwner?.session === active) nativeOwner = null
+        try {
+            session.relay?.close()
+            session.tun.close()
+            worker?.close()
+        } catch (error: Exception) {
+            FieldLog.failure("dataplane_release_pending", error, "mode" to session.mode)
+            safeLog("Native resource release pending")
+            return false
+        }
+        val counters = session.relay?.counters()
+        FieldLog.event(
+            "dataplane_closed", "mode" to session.mode, "accepted" to session.accepted,
+            "admitted_packets" to counters?.admittedPackets, "denied_packets" to counters?.deniedPackets
+        )
+        active = null
+        return true
     }
 
-    private fun reportFailure(active: Session, error: Throwable) {
-        if (active.stopping.get() || !active.failureReported.compareAndSet(false, true)) return
-        active.relay?.stopAdmission()
+    private fun reportFailure(session: Session, error: Throwable) {
+        if (session.stopping.get() || !session.failureReported.compareAndSet(false, true)) return
+        session.relay?.stopAdmission()
         Thread({
-            if (!active.stopping.get()) runCatching { active.onFailure(error) }
-        }, "privatevpn-dataplane-failure").apply {
-            isDaemon = true
-            start()
-        }
+            val notify = synchronized(lock) {
+                active === session && session.accepted && !session.stopping.get()
+            }
+            if (notify) runCatching { session.onFailure(error) }
+        }, "privatevpn-dataplane-failure").apply { isDaemon = true; start() }
     }
 
     private fun safeLog(message: String) {
         runCatching { log(message) }
     }
 
-    private fun buildProxyUrl(
-        host: String,
-        port: Int,
-        username: String,
-        password: String
-    ): String {
-        val encodedUser = encodeUserInfo(username)
-        val encodedPassword = encodeUserInfo(password)
-        return "socks5://$encodedUser:$encodedPassword@$host:$port"
-    }
-
-    private fun encodeUserInfo(value: String): String {
-        return URLEncoder.encode(value, StandardCharsets.UTF_8.toString())
-            .replace("+", "%20")
-    }
-
     private companion object {
-        const val STOP_TIMEOUT_MS = 2_000L
-        val GLOBAL_LOCK = Any()
-        var nativeOwner: NativeOwner? = null
+        val lock = Any()
+        var active: Session? = null
     }
 }

@@ -7,6 +7,16 @@ import org.junit.Test
 class NoraRegionResolverTest {
 
     @Test
+    fun `country photos follow subscription labels and never misidentify North Korea`() {
+        listOf("🇯🇵 Япония +", "東京 Japan", "JP", "Osaka", "Токио", "Киото").forEach { assertRegion("JP", it) }
+        listOf("🇷🇴 Румыния [⌛]", "RO", "București", "România", "Румыния +").forEach { assertRegion("RO", it) }
+        listOf("🇰🇷 Южная Корея", "South Korea", "Республика Корея", "KR", "KOR", "Сеул", "Busan").forEach { assertRegion("KR", it) }
+        assertNull(resolveNoraRegion("North Korea"))
+        assertNull(resolveNoraRegion("Северная Корея"))
+        assertNull(resolveNoraRegion("JP Romania"))
+    }
+
+    @Test
     fun `explicit Antarctica overrides only the compatibility Somalia region`() {
         listOf(
             "🇸🇴 Антарктида",

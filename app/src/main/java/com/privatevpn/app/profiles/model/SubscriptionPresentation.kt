@@ -135,7 +135,7 @@ object SubscriptionPresentation {
     private val ANNOUNCEMENT_SECRET_KEYS = setOf(
         "password", "passwd", "pass", "pwd", "privatekey", "publickey", "presharedkey", "shortid", "shortids",
         "sid", "pbk", "psk", "apikey", "key", "token", "accesstoken", "secret", "authorization", "auth",
-        "uuid", "id", "hwid", "user", "username", "userid"
+        "credentialkey", "credentialid", "uuid", "id", "hwid", "user", "username", "userid"
     )
     /** Build once when Room metadata changes; traffic ticks must not repeatedly parse raw JSON. */
     fun redactor(profiles: List<VpnProfile>, sources: List<SubscriptionSource>): (String) -> String {
@@ -166,7 +166,7 @@ object SubscriptionPresentation {
             when (value) {
                 is JSONObject -> value.keys().forEach { key ->
                     val item = value.opt(key)
-                    if (key in setOf("address", "add", "host", "Host", "authority", "server", "endpoint", "serverName", "sni") && item is String && item.isNotBlank()) {
+                    if (key in setOf("tls_name", "cover_host", "address", "add", "host", "Host", "authority", "server", "endpoint", "serverName", "sni") && item is String && item.isNotBlank()) {
                         add(item); runCatching { URI("scheme://$item").host }.getOrNull()?.let { add(it) }
                     }
                     read(item)

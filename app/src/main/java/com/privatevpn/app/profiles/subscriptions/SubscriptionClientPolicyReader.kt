@@ -14,7 +14,7 @@ object SubscriptionClientPolicyReader {
     val requestHeaders = mapOf(
         "X-Nora-Client" to "nora-android",
         "X-Nora-Metadata-Accept" to "1",
-        "X-Nora-Capabilities" to "display-v1"
+        "X-Nora-Capabilities" to "display-v1, krot-v1"
     )
 
     fun read(headerValues: List<String>, sourceUrl: String, responseUrl: String, statusCode: Int, nowMs: Long): SubscriptionClientPolicy? = runCatching {

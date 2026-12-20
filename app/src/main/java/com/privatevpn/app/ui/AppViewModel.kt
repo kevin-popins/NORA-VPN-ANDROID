@@ -15,9 +15,10 @@ import android.app.Application
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import com.privatevpn.app.core.log.FieldLog
+import com.privatevpn.app.core.log.DiagnosticRecord
 import android.os.Build
 import android.provider.Settings
-import android.util.Log
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -107,7 +108,7 @@ import java.util.UUID
 
 class AppViewModel(application: Application) : AndroidViewModel(application) {
 
-    private val database = PrivateVpnDatabase.build(application.applicationContext)
+    private val database = PrivateVpnDatabase.shared(application.applicationContext)
 
     private val profilesRepository = RoomProfilesRepository(database.profileDao())
     private val subscriptionRepository = RoomSubscriptionRepository(
@@ -135,9 +136,6 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val krotBackendAdapter = KrotBackendAdapter(
         appContext = application.applicationContext
     )
-
-    @Volatile
-    private var activeBackendAdapter: BackendAdapter? = null
 
     @Volatile
     private var activeBackendProfileType: ProfileType? = null
@@ -466,6 +464,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         addLog(LogLevel.ERROR, runtimeError)
                         lastRuntimeErrorLogged = runtimeError
                     }
+                } else if (_connectionError.value == lastRuntimeErrorLogged) {
+                    _connectionError.value = null
+                    lastRuntimeErrorLogged = null
                 }
             }
         }
@@ -499,11 +500,6 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    override fun onCleared() {
-        super.onCleared()
-        runCatching { database.close() }
-    }
-
     fun requestVpnPermissionIntent(): Intent? {
         val snapshot = uiState.value
         if (snapshot.profiles.none { it.isConnectable } ||
@@ -528,7 +524,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun onVpnPermissionResult() {
         vpnManager.onPermissionResult()
-        if (vpnManager.getPrepareIntent() == null) {
+        val granted = vpnManager.getPrepareIntent() == null
+        FieldLog.event("vpn_permission", "granted" to granted)
+        if (granted) {
             addLog(LogLevel.INFO, "Разрешение VPN выдано")
             _connectionError.value = null
         }
@@ -609,6 +607,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun connectVpn() {
         val requestedType = resolveRequestedProfileType()
         val effectiveTargetType = backendSwitchTargetType ?: requestedType
+        FieldLog.event("home_connect", "target" to effectiveTargetType, "status" to vpnManager.status.value)
         if (!backendOperationMutex.tryLock()) {
             val appError = AppErrors.backendSwitchInProgress(
                 fromBackend = backendTypeLabel(resolveCurrentBackendType()),
@@ -633,7 +632,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun disconnectVpn() {
+        FieldLog.event("home_disconnect", "status" to vpnManager.status.value)
         if (!backendOperationMutex.tryLock()) {
+            FieldLog.event("home_disconnect_queued")
             disconnectQueued = true
             profileSwitchRequests.clear()
             addLog(LogLevel.INFO, "BACKEND SWITCH: disconnect поставлен в очередь до завершения текущей операции")
@@ -672,7 +673,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         val storedSelection = snapshot.profiles.firstOrNull { it.id == snapshot.activeProfileId }
-        if (storedSelection != null && !storedSelection.isConnectable) return
+        if (snapshot.activeProfileId != null && storedSelection?.isConnectable != true) {
+            emitTransientMessage("Выбранный сервер больше недоступен. Выберите другой сервер.")
+            return
+        }
         var profile = snapshot.activeProfile ?: connectableProfiles.first()
         profile = recoverProfileWithMissingShortId(profile)
         logSelectedProfileShortIdTrace(profile)
@@ -733,13 +737,22 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         switchPerformed: Boolean
     ) {
         if (!profile.isConnectable) return
-        val presentedProfile = SubscriptionPresentation.apply(profile, snapshot.subscriptions)
-        val targetType = profile.type
+        val sources = subscriptionRepository.subscriptions.first()
+        val current = profilesRepository.getProfile(profile.id)?.takeIf { it.isConnectable }
+            ?: return emitTransientMessage("Выбранный сервер больше недоступен. Выберите другой сервер.")
+        if (disconnectQueued) return
+        val presentedProfile = SubscriptionPresentation.apply(current, sources)
+        val targetType = current.type
+        FieldLog.event("home_profile_start", "type" to targetType, "position" to current.sourceOrder + 1,
+            "subscription" to (current.parentSubscriptionId != null), "split" to snapshot.privateSessionUiState.enabled,
+            "apps" to snapshot.privateSessionUiState.trustedPackages.size, "dns_mode" to snapshot.settingsState.dnsMode,
+            "protected" to presentedProfile.endpointProtectionEnabled, "switch" to switchPerformed)
+        FieldLog.power(getApplication<Application>())
         val backendAdapter = resolveBackendAdapter(targetType)
         val startResult = startBackendWithWarmupRetry(
             backendAdapter = backendAdapter,
             profile = presentedProfile.copy(displayName = presentedProfile.userFacingName),
-            dnsServers = snapshot.dnsState.resolvedServers,
+            dnsServers = resolveDnsState(snapshot.settingsState, current).resolvedServers,
             privateSessionEnabled = snapshot.privateSessionUiState.enabled,
             trustedPackages = snapshot.privateSessionUiState.trustedPackages,
             socksSettings = snapshot.settingsState.socksSettings,
@@ -748,15 +761,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         )
 
         startResult.onSuccess { result ->
-            activeBackendAdapter = backendAdapter
-            activeBackendProfileType = profile.type
-            lastBackendProfileType = profile.type
+            activeBackendProfileType = current.type
+            lastBackendProfileType = current.type
             _connectionError.value = null
-            vpnManager.updateActiveProfileName(profile.userFacingName)
-            VpnRuntimeStateStore.setLastSelectedProfileName(profile.userFacingName)
+            vpnManager.updateActiveProfileName(presentedProfile.userFacingName)
+            VpnRuntimeStateStore.setLastSelectedProfileName(presentedProfile.userFacingName)
             addLog(LogLevel.INFO, "Запрошено подключение VPN")
             addLog(LogLevel.INFO, "Выбран backend: ${backendTypeLabel(profile.type)}")
-            result.notes.forEach { note -> addLog(LogLevel.INFO, note) }
+            if (result.notes.isNotEmpty()) FieldLog.event("backend_notes", "count" to result.notes.size)
             viewModelScope.launch {
                 if (snapshot.activeProfileId == null && snapshot.profiles.any { it.id == profile.id }) {
                     userSettingsRepository.setActiveProfile(profile.id)
@@ -779,15 +791,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         if (!state.realityEnabled || !state.shortId.isNullOrBlank()) return profile
         addLog(
             LogLevel.INFO,
-            "SHORTID TRACE recovery skipped profileId=${profile.id} reason=empty-shortId-supported-by-runtime"
+            "В профиле Reality используется пустой Short ID"
         )
         return profile
     }
 
     private suspend fun disconnectVpnInternal() {
-        val adapter = resolveDisconnectBackend()
-        adapter.stop().onSuccess {
-            activeBackendAdapter = null
+        VpnRuntimeStateStore.stopActive().onSuccess {
             activeBackendProfileType = null
             _connectionError.value = null
             addLog(LogLevel.INFO, "Запрошено отключение VPN")
@@ -935,7 +945,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         runCatching {
             subscriptionRepository.addSubscription(sourceUrl = sourceUrl, displayName = displayName)
         }.onSuccess { source ->
-            addLog(LogLevel.INFO, "Подписка '${source.displayName}' добавлена")
+            addLog(LogLevel.INFO, "Подписка добавлена")
             val message = "Подписка '${source.displayName}' добавлена"
             if (reportToAddScreen) {
                 _addContentEvents.send(
@@ -1046,7 +1056,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             runCatching {
                 subscriptionRepository.renameSubscription(subscriptionId, displayName)
             }.onSuccess {
-                addLog(LogLevel.INFO, "Подписка переименована: $displayName")
+                addLog(LogLevel.INFO, "Подписка переименована")
             }.onFailure { error ->
                 applyUiError(
                     AppErrors.subscriptionMutationFailed(
@@ -1060,7 +1070,6 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun deleteSubscription(subscriptionId: String) {
         viewModelScope.launch(Dispatchers.IO) {
-            val selectedSubscription = uiState.value.subscriptions.firstOrNull { it.id == subscriptionId }
             val activeProfile = uiState.value.activeProfile
             runCatching {
                 subscriptionRepository.deleteSubscription(subscriptionId)
@@ -1070,7 +1079,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             }.onSuccess {
                 addLog(
                     LogLevel.INFO,
-                    "Подписка '${selectedSubscription?.displayName ?: subscriptionId}' удалена"
+                    "Подписка удалена"
                 )
             }.onFailure { error ->
                 applyUiError(
@@ -1145,16 +1154,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun deleteProfile(profileId: String) {
         viewModelScope.launch {
             runCatching {
-                val profile = profilesRepository.getProfile(profileId)
                 profilesRepository.deleteProfile(profileId)
 
                 if (uiState.value.activeProfileId == profileId) {
                     userSettingsRepository.setActiveProfile(null)
                 }
-
-                profile
-            }.onSuccess { deleted ->
-                addLog(LogLevel.INFO, "Профиль '${deleted?.displayName ?: profileId}' удалён")
+            }.onSuccess {
+                addLog(LogLevel.INFO, "Профиль удалён")
             }.onFailure { error ->
                 handleError(
                     userMessage = "Не удалось удалить профиль",
@@ -1181,7 +1187,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             runCatching {
                 profilesRepository.renameProfile(profileId, normalized)
             }.onSuccess {
-                addLog(LogLevel.INFO, "Профиль переименован: $normalized")
+                addLog(LogLevel.INFO, "Профиль переименован")
             }.onFailure { error ->
                 handleError(
                     userMessage = "Не удалось переименовать профиль",
@@ -1206,6 +1212,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         if (!profile.isConnectable) return
+        FieldLog.event("profile_selected", "target" to profile.type, "position" to profile.sourceOrder + 1,
+            "status" to snapshot.vpnStatus, "subscription" to (profile.parentSubscriptionId != null))
         if (!isVpnConnectedOrConnecting(snapshot.vpnStatus)) {
             viewModelScope.launch {
                 persistActiveProfileSelection(profile)
@@ -1219,7 +1227,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
         profileSwitchRequests.offer(profileId)
         if (profileSwitchJob?.isActive == true) {
-            addLog(LogLevel.INFO, "PROFILE SWITCH: в очередь поставлен последний выбор '${profile.displayName}'")
+            addLog(LogLevel.INFO, "Выбранный сервер добавлен в очередь подключения")
             return
         }
 
@@ -1266,7 +1274,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
         addLog(
             LogLevel.INFO,
-            "PROFILE SWITCH: '${beforeStop.activeProfile?.displayName ?: "<unknown>"}' -> '${profile.displayName}'"
+            "Переключение сервера"
         )
         val stopped = performBackendSwitch(
             currentBackendType = resolveCurrentBackendType(),
@@ -1275,13 +1283,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         )
         if (!stopped) return
 
-        profileSwitchRequests.takeLatest()?.let { latestId ->
-            uiState.value.profiles.firstOrNull { it.id == latestId && it.isConnectable }?.let { latestProfile ->
-                profile = latestProfile
-                addLog(LogLevel.INFO, "PROFILE SWITCH: применён последний выбор '${latestProfile.displayName}'")
-            }
-        }
-
+        val latestId = profileSwitchRequests.takeLatest() ?: profile.id
+        profile = profilesRepository.getProfile(latestId)?.takeIf { it.isConnectable }
+            ?: return emitTransientMessage("Выбранный сервер больше недоступен. Выберите другой сервер.")
         profile = recoverProfileWithMissingShortId(profile)
         if (!persistActiveProfileSelection(profile)) return
 
@@ -1331,16 +1335,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         profileId = profile.id
                     )
                 }.onFailure { error ->
-                    addLog(
-                        LogLevel.INFO,
-                        "Не удалось обновить последний сервер подписки '${profile.displayName}': ${error.message}"
-                    )
+                    FieldLog.failure("profile_selection_failed", error)
+                    addLog(LogLevel.INFO, "Не удалось сохранить выбор сервера")
                 }
             }
         }.onSuccess {
             vpnManager.updateActiveProfileName(profile.userFacingName)
             VpnRuntimeStateStore.setLastSelectedProfileName(profile.userFacingName)
-            addLog(LogLevel.INFO, "Активный профиль: ${profile.displayName}")
+            addLog(LogLevel.INFO, "Выбран сервер №${profile.sourceOrder + 1}")
         }.onFailure { error ->
             handleError(
                 userMessage = "Не удалось выбрать активный профиль",
@@ -1380,7 +1382,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             val state = runCatching {
                 vpnSystemSettingsRepository.readSystemVpnIntegrationState()
             }.getOrElse { error ->
-                Log.w("PrivateVPN", "Не удалось прочитать статус Always-on/Lockdown: ${error.message}")
+                FieldLog.failure("system_vpn_status_failed", error)
                 SystemVpnIntegrationState()
             }
             _systemVpnIntegrationState.value = state
@@ -1442,6 +1444,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setPrivateSessionEnabled(enabled: Boolean) {
+        FieldLog.event("split_setting", "enabled" to enabled)
         if (blockSplitTunnelingMutationWhileConnected(action = "toggle private session")) return
 
         viewModelScope.launch {
@@ -1479,11 +1482,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun setVerboseLogs(enabled: Boolean) {
         viewModelScope.launch {
             userSettingsRepository.setVerboseLogs(enabled)
-            addLog(LogLevel.INFO, "Подробные логи: ${if (enabled) "включены" else "выключены"}")
+            addLog(LogLevel.INFO, "Подробный журнал ${if (enabled) "включён" else "выключен"}")
         }
     }
 
     fun setDnsMode(mode: DnsMode) {
+        FieldLog.event("dns_setting", "mode" to mode)
         viewModelScope.launch {
             userSettingsRepository.setDnsMode(mode)
             addLog(LogLevel.INFO, "Режим DNS изменён: ${mode.name}")
@@ -1524,11 +1528,30 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 addLog(LogLevel.INFO, "Параметры localhost SOCKS сохранены")
                 emitTransientMessage("Настройки localhost SOCKS успешно сохранены")
             }.onFailure { error ->
-                addLog(
-                    LogLevel.ERROR,
-                    "Не удалось сохранить localhost SOCKS: ${error.message ?: "unknown error"}"
-                )
+                FieldLog.failure("socks_settings_failed", error)
+                addLog(LogLevel.ERROR, AppErrorCode.SOCKS_002.code)
                 emitTransientMessage("Не удалось сохранить настройки localhost SOCKS")
+            }
+        }
+    }
+
+    private val _exportingJournal = MutableStateFlow(false)
+    val exportingJournal: StateFlow<Boolean> = _exportingJournal
+
+    fun exportJournal(uri: Uri) {
+        if (uri.scheme != "content" || !_exportingJournal.compareAndSet(false, true)) return
+        viewModelScope.launch {
+            try {
+                FieldLog.export {
+                    checkNotNull(getApplication<Application>().contentResolver.openOutputStream(uri, "wt"))
+                }
+                emitTransientMessage("ZIP с журналом сохранён")
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                emitTransientMessage("Не удалось сохранить ZIP. Проверьте место и выберите папку ещё раз.")
+            } finally {
+                _exportingJournal.value = false
             }
         }
     }
@@ -1560,7 +1583,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         .map { profile ->
                             async {
                                 concurrency.withPermit {
-                                    profile.id to measureProfilePing(profile)
+                                    val response = measureProfilePing(profile)
+                                    FieldLog.event("ping", "position" to profile.sourceOrder + 1, "type" to profile.type,
+                                        "ms" to response.substringBefore(' ').toLongOrNull(),
+                                        "result" to when (response) {
+                                            "dns err" -> "dns_error"
+                                            "timeout" -> "timeout"
+                                            "—" -> "unavailable"
+                                            else -> "measured"
+                                        })
+                                    profile.id to response
                                 }
                             }
                         }
@@ -1649,7 +1681,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             SubscriptionSyncStatus.SUCCESS -> {
                 addLog(
                     LogLevel.INFO,
-                    "Подписка ${result.subscriptionId} обновлена. Импортировано ${result.importedProfilesCount}"
+                    "Подписка обновлена. Импортировано серверов — ${result.importedProfilesCount}"
                 )
                 if (showSuccessMessage) {
                     emitTransientMessage("Подписка обновлена: ${result.importedProfilesCount} серверов")
@@ -1662,7 +1694,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     LogLevel.ERROR,
                     AppErrors.subscriptionPartialUpdate(
                         userMessage = message,
-                        technicalReason = "subscription=${result.subscriptionId}, invalid=${result.invalidEntriesCount}"
+                        technicalReason = "invalid=${result.invalidEntriesCount}"
                     ).toLogMessage()
                 )
                 emitTransientMessage(message)
@@ -1670,7 +1702,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
             SubscriptionSyncStatus.EMPTY -> {
                 val message = result.message ?: "Подписка не содержит серверов"
-                addLog(LogLevel.INFO, message)
+                addLog(LogLevel.INFO, "Подписка не содержит серверов")
                 emitTransientMessage(message)
             }
 
@@ -1678,13 +1710,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 val message = result.message ?: "Ошибка обновления подписки"
                 addLog(
                     LogLevel.ERROR,
-                    AppErrors.subscriptionRefreshFailed("subscription=${result.subscriptionId}: $message").toLogMessage()
+                    AppErrors.subscriptionRefreshFailed(message).toLogMessage()
                 )
                 emitTransientMessage(message)
             }
 
             SubscriptionSyncStatus.DISABLED -> {
-                addLog(LogLevel.INFO, "Подписка ${result.subscriptionId} отключена, обновление пропущено")
+                addLog(LogLevel.INFO, "Подписка отключена, обновление пропущено")
             }
 
             SubscriptionSyncStatus.LOADING -> Unit
@@ -1695,16 +1727,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val snapshot = uiState.value
         val rawEntries = snapshot.profiles.size
         val childProfiles = snapshot.profiles.count { it.parentSubscriptionId == subscriptionId }
-        val groupedProfiles = snapshot.profiles
-            .filter { !it.parentSubscriptionId.isNullOrBlank() }
-            .groupBy { it.parentSubscriptionId.orEmpty() }
-            .mapValues { it.value.size }
         val subscriptionCount = snapshot.subscriptions.firstOrNull { it.id == subscriptionId }?.profileCount
-
-        Log.i(
-            "SubscriptionUiMap",
-            "subscription=$subscriptionId rawEntries=$rawEntries childProfiles=$childProfiles " +
-                "groupedProfiles=$groupedProfiles subscriptionProfileCount=${subscriptionCount ?: -1}"
+        FieldLog.event(
+            "subscription_ui", "total" to rawEntries, "listed" to childProfiles,
+            "expected" to subscriptionCount
         )
     }
 
@@ -1748,7 +1774,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun resolveCurrentBackendType(): ProfileType? {
-        return activeBackendProfileType ?: lastBackendProfileType
+        return VpnRuntimeStateStore.activeType() ?: activeBackendProfileType ?: lastBackendProfileType
     }
 
     private fun requiresBackendSwitch(
@@ -1769,6 +1795,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         targetBackendType: ProfileType,
         currentStatus: VpnConnectionStatus
     ): Boolean {
+        FieldLog.event("engine_switch", "from" to currentBackendType, "target" to targetBackendType, "status" to currentStatus)
         val fromBackend = backendTypeLabel(currentBackendType)
         val toBackend = backendTypeLabel(targetBackendType)
 
@@ -1781,10 +1808,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
         return try {
             addLog(LogLevel.INFO, "BACKEND SWITCH: stage=stop backend/container")
-            val stopResult = stopCurrentBackendForSwitch(
-                currentBackendType = currentBackendType,
-                currentStatus = currentStatus
-            )
+            val stopResult = stopCurrentBackendForSwitch()
             val stopError = stopResult.exceptionOrNull()
             if (stopError != null) {
                 val appError = AppErrors.backendSwitchFailed(
@@ -1816,32 +1840,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun stopCurrentBackendForSwitch(
-        currentBackendType: ProfileType?,
-        currentStatus: VpnConnectionStatus
-    ): Result<Unit> {
+    private fun stopCurrentBackendForSwitch(): Result<Unit> {
         return runCatching {
-            when {
-                currentBackendType != null -> {
-                    resolveBackendAdapter(currentBackendType).stop().getOrThrow()
-                }
-
-                currentStatus == VpnConnectionStatus.CONNECTED ||
-                    currentStatus == VpnConnectionStatus.CONNECTING -> {
-                    val xrayStopError = runCatching { xrayBackendAdapter.stop().getOrThrow() }.exceptionOrNull()
-                    val awgStopError = runCatching { awgBackendAdapter.stop().getOrThrow() }.exceptionOrNull()
-                    val krotStopError = runCatching { krotBackendAdapter.stop().getOrThrow() }.exceptionOrNull()
-                    if (xrayStopError != null && awgStopError != null && krotStopError != null) {
-                        throw IllegalStateException(
-                            "Не удалось остановить backend switch fallback. " +
-                                "xray='${xrayStopError.message}', awg='${awgStopError.message}', " +
-                                "krot='${krotStopError.message}'"
-                        )
-                    }
-                }
-            }
-
-            activeBackendAdapter = null
+            VpnRuntimeStateStore.stopActive().getOrThrow()
             activeBackendProfileType = null
         }
     }
@@ -1907,6 +1908,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             if (!awgGuaranteedRetry && !isBackendWarmupIssue(attemptError)) break
 
             val attemptNumber = retryIndex + 1
+            FieldLog.failure("engine_warmup_retry", attemptError, "target" to targetBackendType, "attempt" to attemptNumber)
             addLog(
                 LogLevel.INFO,
                 "BACKEND SWITCH: ${backendTypeLabel(targetBackendType)} ещё прогревается, " +
@@ -1914,6 +1916,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             )
             delay(BACKEND_SWITCH_RETRY_DELAY_MS * retryIndex)
 
+            val latest = profilesRepository.getProfile(profile.id)
+            if (latest?.isConnectable != true || latest.sourceRaw != profile.sourceRaw ||
+                latest.normalizedJson != profile.normalizedJson || disconnectQueued) return result
             result = backendAdapter.start(
                 profile = profile,
                 dnsServers = dnsServers,
@@ -1982,6 +1987,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         error: Throwable,
         fallbackCode: AppErrorCode = AppErrorCode.UI_001
     ) {
+        FieldLog.failure("ui_exception", error, "fallback" to fallbackCode.code)
         val mappedError = AppErrors.fromThrowable(
             error = error,
             fallbackCode = fallbackCode,
@@ -2129,13 +2135,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         val displayName = noraProfileDisplayName(imported.displayName)
-        addLog(LogLevel.INFO, "Профиль '$displayName' импортирован ($sourceLabel)")
+        addLog(LogLevel.INFO, "Профиль импортирован")
         if (imported.dnsFallbackApplied) {
-            addLog(LogLevel.INFO, "Для профиля '$displayName' подставлен DNS по умолчанию")
+            addLog(LogLevel.INFO, "Для профиля выбран DNS по умолчанию")
         }
         val message = if (imported.isPartialImport) {
-            addLog(LogLevel.INFO, "Профиль '$displayName' импортирован частично")
-            imported.importWarnings.forEach { warning -> addLog(LogLevel.INFO, warning) }
+            addLog(LogLevel.INFO, "Профиль импортирован частично")
+            FieldLog.event("profile_import_partial", "warnings" to imported.importWarnings.size)
             "Профиль '$displayName' добавлен частично"
         } else {
             "Профиль '$displayName' успешно добавлен"
@@ -2260,17 +2266,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun resolveDisconnectBackend(): BackendAdapter {
-        activeBackendAdapter?.let { return it }
-
-        return when (activeBackendProfileType ?: lastBackendProfileType ?: uiState.value.activeProfile?.type) {
-            ProfileType.AMNEZIA_WG_20 -> awgBackendAdapter
-            ProfileType.KROT -> krotBackendAdapter
-            else -> xrayBackendAdapter
-        }
-    }
-
     private fun addLog(level: LogLevel, message: String) {
+        val publicMessage = if (level == LogLevel.ERROR) {
+            val code = DiagnosticRecord.code(message)
+            FieldLog.event("app_error", "code" to code)
+            // Do not display untrusted exception details, URLs or server credentials.
+            val known = AppErrorCode.entries.firstOrNull { it.code == code }
+            if (known == null) "Операция завершилась с ошибкой" else "[${known.code}] ${known.defaultUserMessage}"
+        } else message
         val verboseLogsEnabled = uiState.value.settingsState.verboseLogs
         if (level == LogLevel.INFO && !verboseLogsEnabled) return
 
@@ -2279,7 +2282,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             id = logCounter,
             timestampMs = System.currentTimeMillis(),
             level = level,
-            message = SubscriptionPresentation.redact(message, uiState.value.profiles, uiState.value.subscriptions)
+            message = SubscriptionPresentation.redact(publicMessage, uiState.value.profiles, uiState.value.subscriptions)
         )
 
         _logs.update { current -> listOf(entry) + current.take(199) }
@@ -2290,12 +2293,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val normalizedPayload = profile.normalizedJson ?: profile.sourceRaw
         val normalizedState = extractProxyShortIdState(normalizedPayload)
 
-        addLog(
-            LogLevel.INFO,
-            "SHORTID TRACE stage=3 selected profileId=${profile.id} profile='${profile.displayName}' " +
-                "type=${profile.type.name} sourceRaw.shortId=${sourceState.shortIdForLog()} " +
-                "normalized.shortId=${normalizedState.shortIdForLog()}"
-        )
+        if (sourceState.realityEnabled || normalizedState.realityEnabled) {
+            FieldLog.event(
+                "reality_profile", "type" to profile.type,
+                "source_has_sid" to !sourceState.shortId.isNullOrBlank(),
+                "prepared_has_sid" to !normalizedState.shortId.isNullOrBlank()
+            )
+        }
     }
 
     private fun extractProxyShortIdState(payload: String?): ProxyShortIdState {
@@ -2391,13 +2395,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val payloadKind: String,
         val realityEnabled: Boolean = false,
         val shortId: String? = null
-    ) {
-        fun shortIdForLog(): String {
-            val value = shortId?.trim().orEmpty()
-            if (value.isBlank()) return "absent"
-            return "present($value)"
-        }
-    }
+    )
 
     private data class ExternalImportPayload(
         val text: String,
@@ -2475,7 +2473,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val address = runCatching { InetAddress.getByName(endpoint.host) }.getOrElse {
             addLog(
                 LogLevel.INFO,
-                "PING: AWG '${profile.displayName}' host '${endpoint.host}' не резолвится (${it.message ?: "dns error"})"
+                "AWG №${profile.sourceOrder + 1}. Не удалось определить адрес сервера"
             )
             return "dns err"
         }
@@ -2492,8 +2490,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         if (icmpMs != null) {
             addLog(
                 LogLevel.INFO,
-                "PING: AWG '${profile.displayName}' endpoint ${endpoint.host}:${endpoint.port} " +
-                    "измерен через ICMP reachability (${icmpMs}ms), это не WG handshake latency"
+                "AWG №${profile.sourceOrder + 1}. Время ответа ICMP — ${icmpMs} мс"
             )
             return "≈${icmpMs} мс"
         }
@@ -2510,8 +2507,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             if (tcpMs != null) {
                 addLog(
                     LogLevel.INFO,
-                    "PING: AWG '${profile.displayName}' endpoint ${endpoint.host}:${endpoint.port} " +
-                        "измерен через TCP fallback на порту $port (${tcpMs}ms), это не WG handshake latency"
+                    "AWG №${profile.sourceOrder + 1}. Время ответа TCP — ${tcpMs} мс"
                 )
                 return "≈${tcpMs} мс"
             }
@@ -2519,7 +2515,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
         addLog(
             LogLevel.INFO,
-            "PING: AWG '${profile.displayName}' endpoint ${endpoint.host}:${endpoint.port} недоступен по ICMP/TCP fallback"
+            "AWG №${profile.sourceOrder + 1}. Нет ответа по ICMP и TCP"
         )
         return "н/д"
     }

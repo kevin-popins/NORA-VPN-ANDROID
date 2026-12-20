@@ -9,6 +9,7 @@ import com.privatevpn.app.ui.location.noraProfileDisplayName
 
 import android.content.ComponentName
 import android.content.Context
+import com.privatevpn.app.core.log.FieldLog
 import android.content.Intent
 import android.graphics.drawable.Icon
 import android.net.VpnService
@@ -60,20 +61,16 @@ class VpnQuickSettingsTileService : TileService() {
 
         serviceScope.launch {
             val toggler = VpnQuickToggleExecutor(applicationContext)
-            try {
-                val result = toggler.toggle()
-                if (result.isFailure) {
-                    val appError = AppErrors.fromThrowable(
-                        error = result.exceptionOrNull() ?: IllegalStateException("tile toggle failure"),
-                        fallbackCode = AppErrorCode.TILE_002
-                    )
-                    VpnRuntimeStateStore.setError(appError.toUiMessage())
-                    Log.w(TAG, appError.toLogMessage())
-                }
-                updateTileState()
-            } finally {
-                toggler.close()
+            val result = toggler.toggle()
+            if (result.isFailure) {
+                val appError = AppErrors.fromThrowable(
+                    error = result.exceptionOrNull() ?: IllegalStateException("tile toggle failure"),
+                    fallbackCode = AppErrorCode.TILE_002
+                )
+                VpnRuntimeStateStore.reportIdleError(appError.toUiMessage())
+                FieldLog.failure("tile_error", result.exceptionOrNull() ?: IllegalStateException(), "code" to appError.code.code)
             }
+            updateTileState()
         }
     }
 
@@ -118,17 +115,13 @@ class VpnQuickSettingsTileService : TileService() {
         if (!VpnRuntimeStateStore.lastSelectedProfileName.value.isNullOrBlank()) return
 
         runCatching {
-            val database = PrivateVpnDatabase.build(applicationContext)
-            try {
-                val profiles = RoomProfilesRepository(database.profileDao()).profiles.first()
-                val settings = DataStoreUserSettingsRepository(applicationContext).settings.first()
-                val sources = database.subscriptionSourceDao().observeAll().first().map { it.toDomain() }
-                val activeName = profiles.firstOrNull { it.id == settings.activeProfileId && it.isConnectable }?.let { SubscriptionPresentation.apply(it, sources).userFacingName }
-                if (!activeName.isNullOrBlank()) {
-                    VpnRuntimeStateStore.setLastSelectedProfileName(activeName)
-                }
-            } finally {
-                database.close()
+            val database = PrivateVpnDatabase.shared(applicationContext)
+            val profiles = RoomProfilesRepository(database.profileDao()).profiles.first()
+            val settings = DataStoreUserSettingsRepository(applicationContext).settings.first()
+            val sources = database.subscriptionSourceDao().observeAll().first().map { it.toDomain() }
+            val activeName = profiles.firstOrNull { it.id == settings.activeProfileId && it.isConnectable }?.let { SubscriptionPresentation.apply(it, sources).userFacingName }
+            if (!activeName.isNullOrBlank()) {
+                VpnRuntimeStateStore.setLastSelectedProfileName(activeName)
             }
         }
     }
@@ -154,7 +147,7 @@ private class VpnQuickToggleExecutor(
 ) {
     private val context = appContext.applicationContext
     private val database by lazy {
-        PrivateVpnDatabase.build(context)
+        PrivateVpnDatabase.shared(context)
     }
     private val profilesRepository by lazy { RoomProfilesRepository(database.profileDao()) }
     private val userSettingsRepository by lazy { DataStoreUserSettingsRepository(context) }
@@ -178,6 +171,10 @@ private class VpnQuickToggleExecutor(
     }
 
     suspend fun toggle(): Result<Unit> {
+        FieldLog.event("tile_toggle", "status" to vpnManager.status.value)
+        if (VpnRuntimeStateStore.appTrafficMode.value == AppTrafficMode.KROT_TRAFFIC_BLOCKED) {
+            return krotBackendAdapter.stop()
+        }
         return when (vpnManager.status.value) {
             VpnConnectionStatus.CONNECTED,
             VpnConnectionStatus.CONNECTING -> disconnect()
@@ -207,9 +204,13 @@ private class VpnQuickToggleExecutor(
         }
 
         val sources = database.subscriptionSourceDao().observeAll().first().map { it.toDomain() }
-        val presented = SubscriptionPresentation.apply(profile, sources)
-        val dnsServers = resolveDns(settings.dnsMode, settings.customDnsServers, profile)
-        val adapter = resolveBackend(profile.type)
+        val current = profilesRepository.getProfile(profile.id)?.takeIf { it.isConnectable }
+            ?: return Result.failure(IllegalStateException("Профиль больше недоступен"))
+        val presented = SubscriptionPresentation.apply(current, sources)
+        val dnsServers = resolveDns(settings.dnsMode, settings.customDnsServers, current)
+        val adapter = resolveBackend(current.type)
+        FieldLog.event("tile_profile_start", "position" to current.sourceOrder + 1, "type" to current.type,
+            "split" to settings.privateSessionEnabled, "dns_mode" to settings.dnsMode)
 
         return adapter.start(
             profile = presented.copy(displayName = presented.userFacingName),
@@ -226,20 +227,7 @@ private class VpnQuickToggleExecutor(
         }
     }
 
-    private suspend fun disconnect(): Result<Unit> {
-        val xrayResult = runCatching { xrayBackendAdapter.stop().getOrThrow() }
-        val awgResult = runCatching { awgBackendAdapter.stop().getOrThrow() }
-        val krotResult = runCatching { krotBackendAdapter.stop().getOrThrow() }
-
-        return if (xrayResult.isSuccess || awgResult.isSuccess || krotResult.isSuccess) {
-            Result.success(Unit)
-        } else {
-            val firstError = xrayResult.exceptionOrNull()
-                ?: awgResult.exceptionOrNull()
-                ?: krotResult.exceptionOrNull()
-            Result.failure(firstError ?: IllegalStateException("Не удалось отключить VPN"))
-        }
-    }
+    private fun disconnect(): Result<Unit> = VpnRuntimeStateStore.stopActive()
 
     private fun resolveBackend(type: ProfileType): BackendAdapter {
         return when (type) {
@@ -250,10 +238,8 @@ private class VpnQuickToggleExecutor(
     }
 
     private fun resolveProfile(activeProfileId: String?, profiles: List<VpnProfile>): VpnProfile? {
-        val selected = profiles.firstOrNull { it.id == activeProfileId }
-        if (selected != null && !selected.isConnectable) return null
-        val eligible = profiles.filter { it.isConnectable }
-        return selected ?: eligible.firstOrNull()
+        return if (activeProfileId == null) profiles.firstOrNull { it.isConnectable }
+        else profiles.firstOrNull { it.id == activeProfileId && it.isConnectable }
     }
 
     private fun resolveDns(mode: DnsMode, customDns: List<String>, activeProfile: VpnProfile): List<String> {
@@ -266,7 +252,4 @@ private class VpnQuickToggleExecutor(
         }
     }
 
-    fun close() {
-        runCatching { database.close() }
-    }
 }

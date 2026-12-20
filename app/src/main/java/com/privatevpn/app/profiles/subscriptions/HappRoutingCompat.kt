@@ -129,14 +129,16 @@ object HappRoutingCompat {
         ips: List<String>,
         outboundTag: String
     ) {
-        if (domains.isEmpty() && ips.isEmpty()) return
-
-        val rule = JSONObject()
-            .put("type", "field")
-            .put("outboundTag", outboundTag)
-        if (domains.isNotEmpty()) rule.put("domain", JSONArray(domains))
-        if (ips.isNotEmpty()) rule.put("ip", JSONArray(ips))
-        rules.put(rule)
+        // A scope in HAPP is a union. Xray ANDs different selectors in a
+        // single rule, so keep each domain and IP set independent.
+        fun add(field: String, values: List<String>) {
+            if (values.isNotEmpty()) rules.put(
+                JSONObject().put("type", "field").put("outboundTag", outboundTag)
+                    .put(field, JSONArray(values))
+            )
+        }
+        add("domain", domains)
+        add("ip", ips)
     }
 
     private fun buildXrayDns(profile: JSONObject, dnsServers: List<String>): JSONObject? {

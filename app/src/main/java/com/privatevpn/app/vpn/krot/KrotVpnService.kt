@@ -7,7 +7,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
-import android.content.pm.PackageManager
+import android.os.Build
+import com.privatevpn.app.core.backend.krot.KrotRouting
+import com.privatevpn.app.vpn.dataplane.SplitTunnelPacketPolicy
+import java.net.InetAddress
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -20,8 +23,11 @@ import com.privatevpn.app.R
 import com.privatevpn.app.core.backend.krot.KrotConnectionSpec
 import com.privatevpn.app.core.dns.DefaultDnsProvider
 import com.privatevpn.app.core.error.AppError
+import com.privatevpn.app.core.log.FieldLog
 import com.privatevpn.app.core.error.AppErrors
 import com.privatevpn.app.vpn.AppTrafficMode
+import com.privatevpn.app.vpn.PendingTunnel
+import com.privatevpn.app.vpn.dataplane.Tun2ProxyDataPlane
 import com.privatevpn.app.vpn.VpnConnectionStatus
 import com.privatevpn.app.vpn.VpnQuickSettingsTileService
 import com.privatevpn.app.vpn.VpnRuntimeStateStore
@@ -34,7 +40,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.UUID
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class KrotVpnService : VpnService() {
@@ -46,8 +51,19 @@ class KrotVpnService : VpnService() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
     private val connectLock = Any()
-    private val runtimeLogTail = ArrayDeque<String>()
+    @Volatile private var heldTun: ParcelFileDescriptor? = null
+    private val disconnectRequested = AtomicBoolean(false)
     private val networkAvailable = AtomicBoolean(true)
+    private val linkGeneration = java.util.concurrent.atomic.AtomicLong()
+    @Volatile private var phase = KrotPhase.DISPATCH
+    @Volatile private var startedMs = 0L
+
+    private fun recordStop(reason: String) {
+        if (activeRuntimeToken == null) return
+        FieldLog.event("krot_stop", "reason" to reason, "phase" to phase,
+            "cancelled" to (phase != KrotPhase.ACTIVE && !handlingFailure),
+            "held" to (heldTun != null), "duration_ms" to (krotNowMs() - startedMs))
+    }
 
     @Volatile
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
@@ -72,35 +88,52 @@ class KrotVpnService : VpnService() {
         registerNetworkMonitor()
     }
 
+    private val destroyed = AtomicBoolean()
+    private val revoked = AtomicBoolean()
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_CONNECT -> {
-                val profileJson = intent.getStringExtra(EXTRA_PROFILE_JSON).orEmpty()
-                val profileId = intent.getStringExtra(EXTRA_PROFILE_ID).orEmpty()
-                val profileName = intent.getStringExtra(EXTRA_PROFILE_NAME)?.trim()
-                    ?.takeIf { it.isNotBlank() }
-                val dns = intent.getStringArrayListExtra(EXTRA_DNS_SERVERS)?.toList().orEmpty()
-                val privateSessionPolicy = PrivateSessionPolicy(
-                    enabled = intent.getBooleanExtra(EXTRA_PRIVATE_SESSION_ENABLED, false),
-                    trustedPackages = intent.getStringArrayListExtra(EXTRA_PRIVATE_SESSION_TRUSTED_PACKAGES)
-                        ?.toSet()
-                        .orEmpty()
-                )
-
+                val owner = intent.getStringExtra(VpnRuntimeStateStore.EXTRA_OWNER)
+                if (owner == null || !VpnRuntimeStateStore.isRuntimeOwner(owner) || destroyed.get()) {
+                    if (activeRuntimeToken == null) stopSelf(startId)
+                    return START_NOT_STICKY
+                }
+                if (activeRuntimeToken != null) return START_NOT_STICKY
+                activeRuntimeToken = owner
+                phase = KrotPhase.DISPATCH
+                startedMs = krotNowMs()
+                FieldLog.event("krot_start", "network" to networkAvailable.get())
+                disconnectRequested.set(false)
                 serviceScope.launch {
-                    connectVpn(
-                        profileJson = profileJson,
-                        profileId = profileId,
-                        profileName = profileName,
-                        requestedDns = dns,
-                        privateSessionPolicy = privateSessionPolicy
-                    )
+                    if (disconnectRequested.get() || !VpnRuntimeStateStore.isRuntimeOwner(owner)) return@launch
+                    try {
+                        val request = (VpnRuntimeStateStore.consume(owner) as PendingTunnel.Krot)
+                        connectVpn(
+                            runtimeToken = owner,
+                            profileJson = request.profileJson,
+                            profileName = request.profileName,
+                            requestedDns = request.dns,
+                            privateSessionPolicy = PrivateSessionPolicy(request.selective, request.packages)
+                        )
+                    } catch (error: Throwable) {
+                        if (!disconnectRequested.get()) failWithError(
+                            AppErrors.krotRuntimeStartFailed(error.javaClass.simpleName), owner, error
+                        )
+                    }
                 }
             }
 
             ACTION_DISCONNECT -> {
+                val owner = intent.getStringExtra(VpnRuntimeStateStore.EXTRA_OWNER)
+                if (owner == null || !VpnRuntimeStateStore.isRuntimeOwner(owner) || owner != activeRuntimeToken) {
+                    if (activeRuntimeToken == null) stopSelf(startId)
+                    return START_NOT_STICKY
+                }
+                disconnectRequested.set(true)
+                session?.cancelPending()
                 serviceScope.launch {
-                    disconnectVpn()
+                    if (owner == activeRuntimeToken) disconnectVpn()
                 }
             }
         }
@@ -108,40 +141,48 @@ class KrotVpnService : VpnService() {
     }
 
     override fun onRevoke() {
-        val runtimeToken = activeRuntimeToken
-        appendRuntimeLog("KRot VPN permission revoked by Android")
-        cleanupResources()
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        runtimeToken?.let {
-            VpnRuntimeStateStore.finishRuntimeForOwner(it, VpnConnectionStatus.NO_PERMISSION)
-        }
-        activeRuntimeToken = null
-        VpnQuickSettingsTileService.requestTileStateRefresh(this)
+        revoked.set(true)
+        disconnectRequested.set(true)
+        session?.cancelPending()
         stopSelf()
         super.onRevoke()
     }
 
     override fun onDestroy() {
-        val runtimeToken = activeRuntimeToken
+        destroyed.set(true)
+        disconnectRequested.set(true)
+        session?.cancelPending()
         unregisterNetworkMonitor()
-        cleanupResources()
-        serviceScope.cancel()
-        updateReadyOrNoPermission(runtimeToken)
-        activeRuntimeToken = null
+        // A service bind may still need Android's main looper to deliver its
+        // connection. Drain on the same IO lane as connect, never on that looper.
+        serviceScope.launch {
+            val owner = activeRuntimeToken
+            try {
+                recordStop(if (revoked.get()) "revoked" else "destroyed")
+                cleanupResources()
+            } finally {
+                if (owner != null && revoked.get()) {
+                    VpnRuntimeStateStore.finishRuntimeForOwner(owner, VpnConnectionStatus.NO_PERMISSION)
+                } else updateReadyOrNoPermission(owner)
+                activeRuntimeToken = null
+                serviceScope.cancel()
+            }
+        }
         super.onDestroy()
     }
 
     private fun connectVpn(
+        runtimeToken: String,
         profileJson: String,
-        profileId: String,
         profileName: String?,
         requestedDns: List<String>,
         privateSessionPolicy: PrivateSessionPolicy
     ) {
+        phase = KrotPhase.PROFILE
         if (profileJson.isBlank()) {
             failWithError(
                 AppErrors.krotRuntimeStartFailed(
-                    technicalReason = "KRot profile JSON is blank for profile '$profileId'"
+                    technicalReason = "KRot profile JSON is blank"
                 )
             )
             return
@@ -152,22 +193,15 @@ class KrotVpnService : VpnService() {
                 appendRuntimeLog("Повторный KRot ACTION_CONNECT проигнорирован: подключение уже выполняется")
                 return
             }
-            if (
-                session != null &&
-                VpnRuntimeStateStore.status.value == VpnConnectionStatus.CONNECTED
-            ) {
+            if (session != null) {
                 appendRuntimeLog("Повторный KRot ACTION_CONNECT проигнорирован: VPN уже подключён")
                 return
             }
             connectInProgress = true
         }
 
-        val runtimeToken = UUID.randomUUID().toString()
-        activeRuntimeToken = runtimeToken
-        VpnRuntimeStateStore.claimRuntimeOwner(runtimeToken)
 
         handlingFailure = false
-        clearRuntimeLog()
         currentProfileName = profileName
         VpnRuntimeStateStore.setLastSelectedProfileName(currentProfileName)
         VpnRuntimeStateStore.setStatusForOwner(runtimeToken, VpnConnectionStatus.CONNECTING)
@@ -179,53 +213,99 @@ class KrotVpnService : VpnService() {
             runCatching {
                 val spec = KrotConnectionSpec.parseProfilePayload(profileJson)
                 val dnsServers = requestedDns.ifEmpty { spec.dnsServers }.ifEmpty { DefaultDnsProvider.defaultServers }
-                appendRuntimeLog(
-                    "KRot profile '${spec.profileId}' transport=${spec.transportProfile} " +
-                        "server=${spec.server.host}:${spec.server.port}"
-                )
-                appendRuntimeLog("KRot DNS: ${dnsServers.joinToString()}")
-
+                    .filter { runCatching { KrotRouting.parseV4(it) }.isSuccess }
+                require(dnsServers.isNotEmpty()) { "KRot requires an IPv4 resolver" }
+                val manager = checkNotNull(getSystemService(ConnectivityManager::class.java))
+                phase = KrotPhase.POLICY
+                val probeGuard = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    SplitTunnelPacketPolicy(
+                        ownerLookup = { protocol, local, remote -> manager.getConnectionOwnerUid(protocol, local, remote) },
+                        uidAllowed = { it == applicationInfo.uid },
+                        configuredDns = dnsServers.map(InetAddress::getByName).toSet()
+                    )
+                } else null
+                val router = spec.routing?.let {
+                    KrotPacketRouter(it, dnsServers)
+                }
+                val finalDns = router?.virtualDns ?: dnsServers
                 val packetPolicy = SplitTunnelGuardFactory.create(
                     this@KrotVpnService, privateSessionPolicy.enabled,
-                    privateSessionPolicy.trustedPackages, dnsServers
+                    privateSessionPolicy.trustedPackages, finalDns
                 )
                 val openedSession = KrotTunnelSession(
+                    direct = Tun2ProxyDataPlane(applicationContext, ::appendRuntimeLog),
                     spec = spec,
-                    establishTunInterface = {
-                        establishTunInterface(
-                            spec = spec,
-                            requestedDns = dnsServers,
-                            privateSessionPolicy = privateSessionPolicy
-                        )
+                    establishTunInterface = { probe ->
+                        check(!disconnectRequested.get() && VpnRuntimeStateStore.isRuntimeOwner(runtimeToken))
+                        establishTunInterface(spec, if (probe) dnsServers else finalDns, privateSessionPolicy, probe).also {
+                            heldTun?.close()
+                            heldTun = null
+                        }
+                    },
+                    probePolicy = probeGuard,
+                    router = router,
+                    mtu = DEFAULT_MTU,
+                    phase = { phase = it },
+                    verify = { cancelled ->
+                        val exit = spec.server.host.takeIf {
+                            runCatching { KrotRouting.parseV4(it) }.isSuccess
+                        }.orEmpty()
+                        KrotAcceptance.verify(manager, spec.tunnel.clientIp, exit, { phase = it }) {
+                            cancelled() || disconnectRequested.get()
+                        }
                     },
                     protectSocket = { socket -> protect(socket) },
-                    isNetworkAvailable = { networkAvailable.get() },
+                    // Re-read the current physical networks on recovery, even
+                    // when the OS missed a transition during deep sleep.
+                    isNetworkAvailable = { physicalInternetAvailable() },
+                    linkGeneration = { linkGeneration.get() },
+                    recovering = { reconnecting ->
+                        serviceScope.launch {
+                            if (!disconnectRequested.get() && !handlingFailure && !destroyed.get() &&
+                                activeRuntimeToken == runtimeToken && session != null && phase == KrotPhase.ACTIVE) {
+                                val status = if (reconnecting) VpnConnectionStatus.CONNECTING else VpnConnectionStatus.CONNECTED
+                                if (VpnRuntimeStateStore.setStatusForOwner(runtimeToken, status)) {
+                                    updateForegroundNotification()
+                                }
+                            }
+                        }
+                    },
                     log = ::appendRuntimeLog,
                     packetPolicy = packetPolicy,
                     onFailure = { error ->
-                        failWithError(
-                            AppErrors.krotRuntimeStartFailed(
-                                technicalReason = error.message ?: "KRot data-plane loop failed"
-                            ),
-                            runtimeToken
-                        )
+                        serviceScope.launch {
+                            if (!disconnectRequested.get()) failWithError(
+                                AppErrors.krotRuntimeStartFailed(error.javaClass.simpleName),
+                                runtimeToken,
+                                error
+                            )
+                        }
                     }
                 )
                 session = openedSession
+                if (disconnectRequested.get() || destroyed.get() || revoked.get() ||
+                    !VpnRuntimeStateStore.isRuntimeOwner(runtimeToken)) {
+                    openedSession.cancelPending()
+                    return
+                }
                 openedSession.start()
 
+                if (disconnectRequested.get()) return
                 if (!VpnRuntimeStateStore.isRuntimeOwner(runtimeToken)) {
                     throw IllegalStateException("KRot runtime operation was superseded before connect completed")
                 }
                 VpnRuntimeStateStore.startTrafficSamplingForOwner(runtimeToken, applicationInfo.uid)
                 VpnRuntimeStateStore.setStatusForOwner(runtimeToken, VpnConnectionStatus.CONNECTED)
+                phase = KrotPhase.ACTIVE
+                FieldLog.event("krot_ready", "duration_ms" to (krotNowMs() - startedMs),
+                    "routing" to if (router != null) "split" else "full",
+                    "selective" to privateSessionPolicy.enabled)
                 updateForegroundNotification()
             }.onFailure { error ->
-                failWithError(
-                    AppErrors.krotRuntimeStartFailed(
-                        technicalReason = error.message ?: "Не удалось запустить KRot runtime"
-                    ),
-                    runtimeToken
+                if (!disconnectRequested.get()) failWithError(
+                    AppErrors.krotRuntimeStartFailed(error.javaClass.simpleName),
+                    runtimeToken,
+                    error
                 )
             }
         } finally {
@@ -238,25 +318,28 @@ class KrotVpnService : VpnService() {
     private fun disconnectVpn() {
         val runtimeToken = activeRuntimeToken
         runCatching {
+            recordStop("requested")
             cleanupResources()
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
+            if (activeRuntimeToken == runtimeToken) activeRuntimeToken = null
             updateReadyOrNoPermission(runtimeToken)
-            activeRuntimeToken = null
             VpnQuickSettingsTileService.requestTileStateRefresh(this)
         }.onFailure { error ->
             val appError = AppErrors.krotRuntimeStopFailed(
-                technicalReason = error.message ?: "Ошибка при отключении KRot VPN"
+                technicalReason = "KRot stop failed"
             )
             VpnRuntimeStateStore.setError(appError.toUiMessage())
-            Log.w(TAG, appError.toLogMessage(), error)
+            FieldLog.failure("krot_error", error, "code" to "KROT-102", "phase" to phase)
+            Log.w(TAG, "KRot stop failed")
         }
     }
 
     private fun establishTunInterface(
         spec: KrotConnectionSpec,
         requestedDns: List<String>,
-        privateSessionPolicy: PrivateSessionPolicy
+        privateSessionPolicy: PrivateSessionPolicy,
+        probe: Boolean
     ): ParcelFileDescriptor {
         val builder = Builder()
             .setSession(getString(R.string.vpn_notification_title, "KRot"))
@@ -264,27 +347,21 @@ class KrotVpnService : VpnService() {
             .addAddress(spec.tunnel.clientIp, TUN_ADDRESS_PREFIX)
             .addRoute(DEFAULT_ROUTE, DEFAULT_ROUTE_PREFIX)
 
-        applyRoutingPolicy(builder, requestedDns, privateSessionPolicy)
-
-        val tun = builder.establish()
-            ?: throw IllegalStateException("Не удалось установить KRot TUN интерфейс")
-        appendRuntimeLog(
-            "KRot VPN interface established: fd=${tun.fd} " +
-                "client_ip=${spec.tunnel.clientIp}/$TUN_ADDRESS_PREFIX " +
-                "peer=${spec.tunnel.serverIp} route=$DEFAULT_ROUTE/$DEFAULT_ROUTE_PREFIX " +
-                "dns=${requestedDns.joinToString()} mtu=$DEFAULT_MTU"
-        )
-        return tun
+        requestedDns.forEach { builder.addDnsServer(it) }
+        // Excluding our UID before the acceptance check would test the physical
+        // network. Once verified, replace the TUN while keeping the same session.
+        if (probe) {
+            builder.addAllowedApplication(packageName)
+        } else {
+            applyRoutingPolicy(builder, privateSessionPolicy)
+        }
+        return builder.establish() ?: error("KRot TUN unavailable")
     }
 
     private fun applyRoutingPolicy(
         builder: Builder,
-        requestedDns: List<String>,
         privateSessionPolicy: PrivateSessionPolicy
     ) {
-        requestedDns.forEach { dns ->
-            runCatching { builder.addDnsServer(dns) }
-        }
 
         if (privateSessionPolicy.enabled) {
             val allowedPackages = privateSessionPolicy.trustedPackages
@@ -297,11 +374,6 @@ class KrotVpnService : VpnService() {
                 runCatching {
                     builder.addAllowedApplication(packageNameCandidate)
                     appliedPackages += packageNameCandidate
-                }.onFailure { error ->
-                    appendRuntimeLog(
-                        "KRot Private Session: пакет '$packageNameCandidate' пропущен: " +
-                            (error.message ?: "ошибка")
-                    )
                 }
             }
 
@@ -312,25 +384,16 @@ class KrotVpnService : VpnService() {
             }
 
             VpnRuntimeStateStore.setAppTrafficMode(AppTrafficMode.PRIVATE_SESSION_APP_EXCLUDED)
-            appendRuntimeLog("KRot Private Session активен: trusted packages=${appliedPackages.size}")
+            FieldLog.event("krot_selective", "allowed" to appliedPackages.size,
+                "skipped" to (allowedPackages.size - appliedPackages.size))
             return
         }
 
-        runCatching {
-            builder.addDisallowedApplication(packageName)
-            VpnRuntimeStateStore.setAppTrafficMode(AppTrafficMode.FULL_TUNNEL_BACKEND_BYPASS)
-            appendRuntimeLog("KRot full tunnel: пакет $packageName исключён из VPN как loop-guard")
-        }.onFailure { error ->
-            val reason = if (error is PackageManager.NameNotFoundException) {
-                "пакет не найден"
-            } else {
-                error.message ?: "неизвестная ошибка"
-            }
-            appendRuntimeLog("KRot loop-guard не применён: $reason")
-        }
+        builder.addDisallowedApplication(packageName)
+        VpnRuntimeStateStore.setAppTrafficMode(AppTrafficMode.FULL_TUNNEL_BACKEND_BYPASS)
     }
 
-    private fun cleanupResources() {
+    private fun cleanupResources(holdRoutes: Boolean = false) {
         synchronized(connectLock) {
             connectInProgress = false
         }
@@ -340,7 +403,11 @@ class KrotVpnService : VpnService() {
         if (ownsRuntime && traffic.connectedAtMs != null) {
             VpnSessionHistoryStore.recordCompletedSession(this, traffic, currentProfileName)
         }
-        session?.stop()
+        if (!holdRoutes) {
+            heldTun?.close()
+            heldTun = null
+        }
+        session?.stop(holdRoutes)?.let { heldTun = it }
         session = null
         if (runtimeToken != null && ownsRuntime) {
             VpnRuntimeStateStore.stopTrafficSamplingForOwner(runtimeToken)
@@ -351,11 +418,12 @@ class KrotVpnService : VpnService() {
         val manager = getSystemService(ConnectivityManager::class.java) ?: return
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
+                linkGeneration.incrementAndGet()
                 refreshNetworkAvailability("network available")
             }
 
             override fun onLost(network: Network) {
-                refreshNetworkAvailability("network lost")
+                refreshNetworkAvailability("network lost", network)
             }
 
             override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
@@ -363,11 +431,18 @@ class KrotVpnService : VpnService() {
             }
         }
         runCatching {
-            manager.registerDefaultNetworkCallback(callback)
+            // The default network may remain the VPN while Wi-Fi and mobile disappear.
+            manager.registerNetworkCallback(
+                android.net.NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    .build(), callback
+            )
             networkCallback = callback
             refreshNetworkAvailability("network monitor registered")
         }.onFailure { error ->
-            Log.w(TAG, "KRot network monitor registration failed", error)
+            FieldLog.failure("krot_network_monitor", error)
+            Log.w(TAG, "KRot network monitor registration failed")
         }
     }
 
@@ -379,58 +454,66 @@ class KrotVpnService : VpnService() {
         }
     }
 
-    private fun refreshNetworkAvailability(reason: String) {
-        val manager = getSystemService(ConnectivityManager::class.java) ?: return
-        val usable = manager.allNetworks.any { network ->
+    private fun physicalInternetAvailable(lost: Network? = null): Boolean {
+        val manager = getSystemService(ConnectivityManager::class.java) ?: return false
+        return manager.allNetworks.any { network ->
+            if (network == lost) return@any false
             val capabilities = manager.getNetworkCapabilities(network) ?: return@any false
             capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
+                !capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL) &&
                 !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
         }
+    }
+
+    private fun refreshNetworkAvailability(reason: String, lost: Network? = null) {
+        val usable = physicalInternetAvailable(lost)
         if (networkAvailable.getAndSet(usable) != usable) {
+            if (usable) linkGeneration.incrementAndGet()
+            session?.networkChanged(usable)
+            if (activeRuntimeToken != null) FieldLog.event("krot_network", "available" to usable, "phase" to phase)
             appendRuntimeLog("KRot network availability=$usable ($reason)")
         }
     }
 
-    private fun failWithError(appError: AppError, runtimeToken: String? = activeRuntimeToken) {
+    private fun failWithError(
+        appError: AppError,
+        runtimeToken: String? = activeRuntimeToken,
+        cause: Throwable? = null
+    ) {
         if (runtimeToken != null &&
             (runtimeToken != activeRuntimeToken || !VpnRuntimeStateStore.isRuntimeOwner(runtimeToken))) return
         if (handlingFailure) return
         handlingFailure = true
 
-        val details = synchronized(runtimeLogTail) {
-            runtimeLogTail.joinToString(" | ")
+        Log.w(TAG, "KRot error " + appError.code.code)
+        cleanupResources(holdRoutes = true)
+        val fields = arrayOf<Pair<String, Any?>>(
+            "code" to "KROT-101", "phase" to phase, "held" to (heldTun != null),
+            "network" to networkAvailable.get(), "duration_ms" to (krotNowMs() - startedMs)
+        )
+        if (cause == null) FieldLog.event("krot_error", *fields)
+        else FieldLog.failure("krot_error", cause, *fields)
+        val enrichedError = if (heldTun != null) {
+            appError.copy(userMessage = "Соединение прервано. Трафик заблокирован до отключения VPN.")
+        } else {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            appError
         }
-        val technicalReason = buildString {
-            appError.technicalReason?.takeIf { it.isNotBlank() }?.let { append(it) }
-            if (details.isNotBlank()) {
-                if (isNotEmpty()) append(" | ")
-                val trimmedTail = if (details.length <= MAX_RUNTIME_TAIL_IN_ERROR) {
-                    details
-                } else {
-                    details.takeLast(MAX_RUNTIME_TAIL_IN_ERROR)
-                }
-                append("runtime_tail=").append(trimmedTail)
-            }
-        }.ifBlank { appError.technicalReason }
-
-        val enrichedError = appError.copy(technicalReason = technicalReason)
-        Log.w(TAG, enrichedError.toLogMessage())
-        appendRuntimeLog("ERROR ${enrichedError.toLogMessage()}")
-
-        cleanupResources()
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        if (heldTun == null && activeRuntimeToken == runtimeToken) activeRuntimeToken = null
         val errorApplied = runtimeToken?.let {
-            VpnRuntimeStateStore.finishRuntimeErrorForOwner(it, enrichedError.toUiMessage())
+            VpnRuntimeStateStore.finishRuntimeErrorForOwner(
+                it, enrichedError.toUiMessage(),
+                if (heldTun != null) AppTrafficMode.KROT_TRAFFIC_BLOCKED else AppTrafficMode.UNKNOWN
+            )
         } ?: false
         if (runtimeToken == null) {
             VpnRuntimeStateStore.setError(enrichedError.toUiMessage())
         } else if (!errorApplied) {
             Log.i(TAG, "Ignoring stale KRot runtime error from superseded owner")
         }
-        if (activeRuntimeToken == runtimeToken) {
-            activeRuntimeToken = null
-        }
+        if (heldTun != null) updateForegroundNotification()
         VpnQuickSettingsTileService.requestTileStateRefresh(this)
     }
 
@@ -456,6 +539,8 @@ class KrotVpnService : VpnService() {
         )
         val disconnectIntent = Intent(this, KrotVpnService::class.java).apply {
             action = ACTION_DISCONNECT
+            putExtra(VpnRuntimeStateStore.EXTRA_OWNER, activeRuntimeToken)
+            data = android.net.Uri.parse("nora-internal://disconnect/$activeRuntimeToken")
         }
         val disconnectPendingIntent = PendingIntent.getService(
             this,
@@ -511,37 +596,24 @@ class KrotVpnService : VpnService() {
         runCatching {
             manager.notify(NOTIFICATION_ID, buildNotification())
         }.onFailure { error ->
-            appendRuntimeLog("Не удалось обновить KRot foreground notification: ${error.message ?: "ошибка"}")
+            FieldLog.failure("krot_notification_error", error)
         }
         VpnQuickSettingsTileService.requestTileStateRefresh(this)
     }
 
     private fun appendRuntimeLog(message: String) {
-        Log.i(TAG, message)
-        synchronized(runtimeLogTail) {
-            if (runtimeLogTail.size >= MAX_LOG_LINES) {
-                runtimeLogTail.removeFirst()
-            }
-            runtimeLogTail.addLast(message.take(MAX_LOG_CHARS))
-        }
-    }
-
-    private fun clearRuntimeLog() {
-        synchronized(runtimeLogTail) {
-            runtimeLogTail.clear()
-        }
+        // Never send provider endpoints, packet addresses or TLS errors to logcat.
+        if (message.startsWith("KRot data-plane counters:") ||
+            message.startsWith("KRot DNS and HTTPS verified") ||
+            message.startsWith("KRot session resumed after transport loss") ||
+            message == "KRot session established"
+        ) Log.i(TAG, message)
     }
 
     companion object {
         private const val TAG: String = "KrotVpnService"
         const val ACTION_CONNECT: String = "com.privatevpn.app.vpn.krot.ACTION_CONNECT"
         const val ACTION_DISCONNECT: String = "com.privatevpn.app.vpn.krot.ACTION_DISCONNECT"
-        const val EXTRA_PROFILE_JSON: String = "extra_krot_profile_json"
-        const val EXTRA_PROFILE_ID: String = "extra_profile_id"
-        const val EXTRA_PROFILE_NAME: String = "extra_profile_name"
-        const val EXTRA_DNS_SERVERS: String = "extra_dns_servers"
-        const val EXTRA_PRIVATE_SESSION_ENABLED: String = "extra_private_session_enabled"
-        const val EXTRA_PRIVATE_SESSION_TRUSTED_PACKAGES: String = "extra_private_session_trusted_packages"
 
         private const val NOTIFICATION_ID: Int = 102
         private const val CHANNEL_ID: String = "privatevpn_service"
@@ -549,8 +621,5 @@ class KrotVpnService : VpnService() {
         private const val TUN_ADDRESS_PREFIX: Int = 32
         private const val DEFAULT_ROUTE: String = "0.0.0.0"
         private const val DEFAULT_ROUTE_PREFIX: Int = 0
-        private const val MAX_LOG_LINES: Int = 80
-        private const val MAX_LOG_CHARS: Int = 3000
-        private const val MAX_RUNTIME_TAIL_IN_ERROR: Int = 1800
     }
 }

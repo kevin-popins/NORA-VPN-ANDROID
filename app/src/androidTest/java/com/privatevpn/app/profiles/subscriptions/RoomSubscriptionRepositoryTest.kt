@@ -65,6 +65,160 @@ class RoomSubscriptionRepositoryTest {
         }
     )
 
+    @Test fun mixedKrotRoundtripPreservesOrderIdentityAndProtectedPolicy() = runBlocking {
+        val repository = repository()
+        val now = System.currentTimeMillis() / 1000
+        val policy = mapOf("X-Nora-Metadata" to metadata(now, 1, true))
+        val xray = org.json.JSONArray(realBody()).getJSONObject(0)
+        fun mixed(title: String, key: String, first: Boolean): String {
+            val payload = JSONObject().put("schema", "nora-connection-key-v1")
+                .put("profile_id", "stable").put("transport_profile", "tls_http_cover_v1").put("display_name", title)
+                .put("server", JSONObject().put("host", "198.51.100.45").put("port", 443).put("tls_name", "example.invalid"))
+                .put("credentials", JSONObject().put("credential_id", "demo").put("credential_key", key))
+                .put("tunnel", JSONObject().put("client_ip", "10.66.0.2").put("server_ip", "10.66.0.1")
+                    .put("cidr", "10.66.0.0/24").put("dns", org.json.JSONArray().put("1.1.1.1")))
+                .put("routing", JSONObject().put("direct_domains", org.json.JSONArray().put("ru")))
+            val krot = "nora1." + Base64.getUrlEncoder().withoutPadding().encodeToString(payload.toString().toByteArray())
+            return org.json.JSONArray(if (first) listOf(krot, xray) else listOf(xray, krot)).toString()
+        }
+        val initial = Base64.getEncoder().encodeToString(ByteArray(32) { 1 })
+        val rotated = Base64.getEncoder().encodeToString(ByteArray(32) { 2 })
+        response = { Response(body = mixed("First", initial, false), headers = policy) }
+        val source = repository.importValidatedSubscription("https://example.invalid/sub/demo", "Demo")
+        assertEquals("display-v1, krot-v1", requests.single().headers["x-nora-capabilities"])
+        assertEquals("nora-android", requests.single().headers["x-nora-client"])
+        val before = database.profileDao().findBySubscriptionId(source.id).map { it.toDomain() }
+        assertEquals(listOf("Synthetic 1", "First"), before.map { it.displayName })
+        repository.setLastSelectedProfile(source.id, before.last().id)
+        requests.clear()
+        response = { Response(body = mixed("Renamed", rotated, true), headers = policy) }
+        val refreshed = repository.refreshSubscription(source.id, true)
+        assertEquals(SubscriptionSyncStatus.SUCCESS, refreshed.status)
+        assertEquals(1, requests.size)
+        val after = database.profileDao().findBySubscriptionId(source.id).map { it.toDomain() }
+        assertEquals(before.map { it.id }.reversed(), after.map { it.id })
+        assertEquals("Renamed", after.first().displayName)
+        assertTrue(after.first().normalizedJson!!.contains(rotated))
+        val saved = repository.getSubscription(source.id)!!
+        assertEquals(before.last().id, saved.lastSelectedProfileId)
+        assertTrue(SubscriptionMetadataCodec.decode(saved.metadata).clientPolicy!!.endpointProtectionEnabled)
+        requests.clear()
+        response = { Response(body = mixed("Bad", "x", false), headers = policy) }
+        assertEquals(SubscriptionSyncStatus.ERROR, repository.refreshSubscription(source.id, true).status)
+        assertEquals(after, database.profileDao().findBySubscriptionId(source.id).map { it.toDomain() })
+        assertEquals(1, requests.size)
+        requests.clear()
+        val only = org.json.JSONArray(mixed("Netherlands", rotated, true)).getString(0)
+        response = { Response(body = org.json.JSONArray().put(only).toString(), headers = policy) }
+        assertEquals(SubscriptionSyncStatus.SUCCESS, repository.refreshSubscription(source.id, true).status)
+        val sole = database.profileDao().findBySubscriptionId(source.id).single().toDomain()
+        assertEquals(after.first().id, sole.id)
+        assertEquals(sole.id, repository.getSubscription(source.id)!!.lastSelectedProfileId)
+        assertEquals(1, requests.size)
+    }
+
+    private fun krotBody(): String {
+        val payload = JSONObject().put("schema", "nora-connection-key-v1")
+            .put("profile_id", "synthetic").put("transport_profile", "tls_http_cover_v1").put("display_name", "Synthetic KRot")
+            .put("server", JSONObject().put("host", "198.51.100.45").put("port", 443).put("tls_name", "example.invalid"))
+            .put("credentials", JSONObject().put("credential_id", "fixture")
+                .put("credential_key", Base64.getEncoder().encodeToString(ByteArray(32) { 1 })))
+            .put("tunnel", JSONObject().put("client_ip", "10.66.1.10").put("server_ip", "10.66.0.1")
+                .put("cidr", "10.66.0.0/16").put("dns", org.json.JSONArray().put("1.1.1.1")))
+            .put("routing", JSONObject().put("direct_domains", org.json.JSONArray().put("ru"))
+                .put("direct_ips", org.json.JSONArray()))
+        val key = "nora1." + Base64.getUrlEncoder().withoutPadding().encodeToString(payload.toString().toByteArray())
+        return org.json.JSONArray().put(key).toString()
+    }
+
+    private suspend fun setClientMode(repository: RoomSubscriptionRepository, id: String, mode: SubscriptionClientMode) {
+        val saved = repository.getSubscription(id)!!
+        database.subscriptionSourceDao().upsert(saved.copy(metadata = SubscriptionMetadataCodec.encode(
+            SubscriptionMetadataCodec.decode(saved.metadata).copy(clientMode = mode.wireValue)
+        )).toEntity())
+    }
+
+    @Test fun noraUpgradeUsesOriginalUrlAndSingleExistingDeviceInEverySavedMode() = runBlocking {
+        val repository = repository()
+        val key = krotBody()
+        for (host in listOf("nora.rest", "NORA.REST:443")) {
+            for (mode in SubscriptionClientMode.entries) {
+                val url = "https://$host/sub/FiXtUrE-${mode.wireValue}/happ?client=happ&flag=a%2FB"
+                val source = repository.addSubscription(url, "Synthetic")
+                setClientMode(repository, source.id, mode)
+                for (body in listOf(realBody(), key, realBody())) {
+                    requests.clear()
+                    response = { Response(body = body) }
+                    assertEquals(SubscriptionSyncStatus.SUCCESS, repository.refreshSubscription(source.id, true).status)
+                    val request = requests.single()
+                    assertEquals(url, request.url)
+                    assertEquals("synthetic-existing-device", request.headers["x-hwid"])
+                    assertEquals("PrivateVPN-Android/1.0", request.headers["user-agent"])
+                    assertEquals("nora-android", request.headers["x-nora-client"])
+                    assertEquals("display-v1, krot-v1", request.headers["x-nora-capabilities"])
+                    assertEquals("1", request.headers["x-nora-metadata-accept"])
+                    assertFalse("x-client-name" in request.headers)
+                    assertEquals(url, repository.getSubscription(source.id)!!.sourceUrl)
+                    assertEquals(if (body == key) 1 else 2, database.profileDao().findBySubscriptionId(source.id).size)
+                }
+            }
+        }
+    }
+
+    @Test fun krotRequiresNegotiatedSecureOriginIncludingEveryRedirect() = runBlocking {
+        val repository = repository()
+        val key = krotBody()
+        for (sourceUrl in listOf("http://example.invalid/sub/demo", "https://example.invalid/sub/demo",
+            "https://nora.rest/sub/demo")) {
+            requests.clear()
+            response = { Response(body = realBody()) }
+            val source = repository.importValidatedSubscription(sourceUrl, "Synthetic")
+            val before = database.profileDao().findBySubscriptionId(source.id)
+            requests.clear()
+            response = { request ->
+                when {
+                    sourceUrl.startsWith("http://") -> Response(body = key)
+                    request.url == sourceUrl -> Response(302, headers = mapOf("Location" to "https://other.invalid/sub/hop"))
+                    request.url.contains("other.invalid") -> Response(302, headers = mapOf("Location" to "$sourceUrl/returned"))
+                    else -> Response(body = key)
+                }
+            }
+            assertEquals(SubscriptionSyncStatus.ERROR, repository.refreshSubscription(source.id, true).status)
+            assertEquals(before, database.profileDao().findBySubscriptionId(source.id))
+            if (sourceUrl.startsWith("http://")) assertEquals("display-v1", requests.single().headers["x-nora-capabilities"])
+            if (sourceUrl.startsWith("https://nora.rest")) assertEquals(1, requests.size)
+            if (sourceUrl.startsWith("https://example.invalid")) {
+                assertEquals(3, requests.size)
+                assertTrue(requests.drop(1).all { "x-hwid" !in it.headers && "x-nora-capabilities" !in it.headers })
+            }
+        }
+    }
+
+    @Test fun otherOriginsKeepLegacyModeAndCannotInjectAnUnnegotiatedKrotRetry() = runBlocking {
+        val repository = repository()
+        val key = krotBody()
+        val url = "https://nora.rest.example.invalid/sub/demo"
+        val source = repository.importValidatedSubscription(url, "Synthetic")
+        assertFalse("x-hwid" in requests.single().headers)
+        val before = database.profileDao().findBySubscriptionId(source.id)
+        setClientMode(repository, source.id, SubscriptionClientMode.HAPP)
+        requests.clear()
+        response = { Response(body = key) }
+        assertEquals(SubscriptionSyncStatus.ERROR, repository.refreshSubscription(source.id, true).status)
+        assertEquals("$url/happ", requests.single().url)
+        assertEquals("Happ/1.0", requests.single().headers["user-agent"])
+        assertEquals("display-v1", requests.single().headers["x-nora-capabilities"])
+        setClientMode(repository, source.id, SubscriptionClientMode.AUTO)
+        requests.clear()
+        response = { request ->
+            if (request.headers["user-agent"] == "Happ/1.0") Response(body = key)
+            else Response(failure = SocketTimeoutException("fixture"))
+        }
+        assertEquals(SubscriptionSyncStatus.ERROR, repository.refreshSubscription(source.id, true).status)
+        assertTrue(requests.any { it.headers["user-agent"] == "Happ/1.0" })
+        assertEquals(before, database.profileDao().findBySubscriptionId(source.id))
+    }
+
     @Test fun validatedImportReturnsOnlyAfterRealCommitAndDeduplicatesSameURL() = runBlocking {
         val repository = repository()
         val url = "https://EXAMPLE.invalid:443/sub/Stable?token=AbC%2fD"
@@ -317,6 +471,119 @@ class RoomSubscriptionRepositoryTest {
         assertTrue(requests.size >= 3)
         assertEquals(setOf("synthetic-existing-device"), requests.mapNotNull { it.headers["x-hwid"] }.toSet())
         assertNull(SubscriptionMetadataCodec.decode(saved.metadata).providerMessage)
+    }
+
+    @Test fun matchingHwidGetIsNotReplayedAfterFullManualOrConditional200() = runBlocking {
+        val repo = repository()
+        val url = "https://example.invalid/feed/Case?sig=A%2Fb"
+        val source = repo.addSubscription(url, "Synthetic")
+        setClientMode(repo, source.id, SubscriptionClientMode.MARZBAN_HWID)
+        for (manual in listOf(false, true)) {
+            val current = repo.getSubscription(source.id)!!
+            database.subscriptionSourceDao().upsert(current.copy(
+                lastSuccessAtMs = 0, lastUpdatedAtMs = 0, etag = "old",
+                lastModified = "Tue, 17 Nov 2026 00:00:00 GMT"
+            ).toEntity())
+            requests.clear()
+            response = { request ->
+                if (request.headers["user-agent"] == "Happ/1.0") Response(body = realBody())
+                else Response(body = unknownMarkerBody)
+            }
+            assertEquals(SubscriptionSyncStatus.SUCCESS, repo.refreshSubscription(source.id, manual).status)
+            assertEquals(listOf(url, url), requests.map { it.url })
+            assertEquals(listOf("PrivateVPN-Android/1.0", "Happ/1.0"), requests.map { it.headers["user-agent"] })
+            assertEquals(listOf("display-v1, krot-v1", "display-v1"), requests.map { it.headers["x-nora-capabilities"] })
+            assertTrue(requests.all { it.headers["x-hwid"] == "synthetic-existing-device" })
+            assertEquals(!manual, "if-none-match" in requests.first().headers)
+            assertEquals(!manual, "if-modified-since" in requests.first().headers)
+            assertFalse("if-none-match" in requests.last().headers)
+            assertFalse("if-modified-since" in requests.last().headers)
+        }
+    }
+
+    @Test fun differentHwidAndPathRemainDistinctCompatibilityAttempts() = runBlocking {
+        val repo = repository()
+        val url = "https://example.invalid/sub/demo?provider=Case"
+        val source = repo.addSubscription(url, "Synthetic")
+        response = { request ->
+            if (request.url.endsWith("/happ?provider=Case")) Response(body = realBody())
+            else Response(body = unknownMarkerBody)
+        }
+        assertEquals(SubscriptionSyncStatus.SUCCESS, repo.refreshSubscription(source.id, true).status)
+        assertEquals(listOf(url, url, url, "https://example.invalid/sub/demo/happ?provider=Case"), requests.map { it.url })
+        assertNull(requests.first().headers["x-hwid"])
+        assertTrue(requests.drop(1).all { it.headers["x-hwid"] == "synthetic-existing-device" })
+        assertEquals(listOf("PrivateVPN-Android/1.0", "PrivateVPN-Android/1.0", "Happ/1.0", "Happ/1.0"),
+            requests.map { it.headers["user-agent"] })
+    }
+
+    @Test fun failedHwidAttemptCanStillRetryUnconditionallyWithSameDevice() = runBlocking {
+        val repo = repository()
+        val source = repo.addSubscription("https://example.invalid/feed/test", "Synthetic")
+        setClientMode(repo, source.id, SubscriptionClientMode.MARZBAN_HWID)
+        database.subscriptionSourceDao().upsert(repo.getSubscription(source.id)!!.copy(
+            lastSuccessAtMs = 0, lastUpdatedAtMs = 0, etag = "old"
+        ).toEntity())
+        response = { request -> when {
+            request.headers.containsKey("if-none-match") -> Response(failure = SocketTimeoutException("fixture"))
+            request.headers["user-agent"] == "PrivateVPN-Android/1.0" -> Response(body = realBody())
+            else -> Response(body = unknownMarkerBody)
+        } }
+        assertEquals(SubscriptionSyncStatus.SUCCESS, repo.refreshSubscription(source.id, false).status)
+        assertEquals("old", requests.first().headers["if-none-match"])
+        assertNull(requests[1].headers["if-none-match"])
+        assertEquals(requests.first().headers["x-hwid"], requests[1].headers["x-hwid"])
+        assertEquals(requests.first().headers["x-nora-capabilities"], requests[1].headers["x-nora-capabilities"])
+        assertEquals(2, database.profileDao().findBySubscriptionId(source.id).size)
+    }
+
+    @Test fun redirectedHwidMarkerStillAllowsFreshBaseRequest() = runBlocking {
+        val repo = repository()
+        val url = "https://example.invalid/feed/redirect"
+        val source = repo.addSubscription(url, "Synthetic")
+        setClientMode(repo, source.id, SubscriptionClientMode.MARZBAN_HWID)
+        var viaRedirect = true
+        response = { request -> when {
+            request.url == url && viaRedirect -> {
+                viaRedirect = false
+                Response(status = 302, headers = mapOf("Location" to "https://example.invalid/marker"))
+            }
+            request.url == url && request.headers["user-agent"] == "PrivateVPN-Android/1.0" -> Response(body = realBody())
+            else -> Response(body = unknownMarkerBody)
+        } }
+        assertEquals(SubscriptionSyncStatus.SUCCESS, repo.refreshSubscription(source.id, true).status)
+        assertEquals(listOf(url, "https://example.invalid/marker", url, url), requests.map { it.url })
+        assertEquals(2, database.profileDao().findBySubscriptionId(source.id).size)
+    }
+
+    @Test fun deniedOfficialRefreshPreservesBindingAndDistinguishesExplicitDeviceLimit() = runBlocking {
+        val repo = repository()
+        val now = System.currentTimeMillis() / 1000
+        response = { Response(body = realBody(), headers = mapOf("ETag" to "good",
+            "X-Nora-Metadata" to metadata(now, 2, true))) }
+        val source = repo.importValidatedSubscription("https://nora.rest/sub/fixture", "Synthetic")
+        val children = database.profileDao().findBySubscriptionId(source.id)
+        repo.setLastSelectedProfile(source.id, children.last().id)
+        val before = repo.getSubscription(source.id)!!
+        for (maxReached in listOf(false, true)) {
+            requests.clear()
+            val headers = mutableMapOf("X-Hwid-Limit" to "true", "X-Nora-Metadata" to metadata(now, 3, false))
+            if (maxReached) headers["x-hwid-max-devices-reached"] = "true"
+            response = { Response(status = 403, body = "PRIVATE_RESPONSE_CANARY", headers = headers) }
+            val result = repo.refreshSubscription(source.id, true)
+            val saved = repo.getSubscription(source.id)!!
+            assertEquals(SubscriptionSyncStatus.ERROR, result.status)
+            assertEquals(1, requests.size)
+            assertEquals(maxReached, result.message.orEmpty().contains("лимит устройств"))
+            assertFalse(result.message.orEmpty().contains("PRIVATE_RESPONSE_CANARY"))
+            assertFalse(result.message.orEmpty().contains("HTTP 0"))
+            assertEquals(403, SubscriptionMetadataCodec.decode(saved.metadata).diagnostics?.httpStatusCode)
+            assertEquals(SubscriptionMetadataCodec.decode(before.metadata).clientPolicy,
+                SubscriptionMetadataCodec.decode(saved.metadata).clientPolicy)
+            assertEquals(before.etag, saved.etag)
+            assertEquals(before.lastSelectedProfileId, saved.lastSelectedProfileId)
+            assertEquals(children, database.profileDao().findBySubscriptionId(source.id))
+        }
     }
 
     @Test fun markerOnlyResponseRetainsLastGoodChildrenSelectionValidatorsAndPolicy() = runBlocking {

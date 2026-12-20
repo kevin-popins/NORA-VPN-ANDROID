@@ -47,36 +47,23 @@ class VpnController(private val appContext: Context) {
             return Result.failure(AppException(appError))
         }
 
-        if (status.value == VpnConnectionStatus.CONNECTED) {
-            return Result.success(Unit)
-        }
-        if (status.value == VpnConnectionStatus.CONNECTING) {
-            return Result.success(Unit)
-        }
-
+        val owner = VpnRuntimeStateStore.reserve(com.privatevpn.app.profiles.model.ProfileType.XRAY_JSON) { token ->
+            runCatching {
+                appContext.startService(Intent(appContext, PrivateVpnService::class.java).apply {
+                    action = PrivateVpnService.ACTION_DISCONNECT
+                    putExtra(VpnRuntimeStateStore.EXTRA_OWNER, token)
+                })
+                Unit
+            }
+        } ?: return Result.failure(IllegalStateException("Другое подключение уже запущено"))
         return runCatching {
-            VpnRuntimeStateStore.setStatus(VpnConnectionStatus.CONNECTING)
             val intent = Intent(appContext, PrivateVpnService::class.java).apply {
                 action = PrivateVpnService.ACTION_CONNECT
-                putStringArrayListExtra(
-                    PrivateVpnService.EXTRA_DNS_SERVERS,
-                    ArrayList(request.dnsServers)
-                )
-                putExtra(PrivateVpnService.EXTRA_RUNTIME_CONFIG, request.runtimeConfig)
-                putExtra(PrivateVpnService.EXTRA_PROFILE_ID, request.profileId)
-                putExtra(PrivateVpnService.EXTRA_PROFILE_NAME, request.profileName)
-                putExtra(PrivateVpnService.EXTRA_ENDPOINT_PROTECTION, request.endpointProtectionEnabled)
-                putExtra(PrivateVpnService.EXTRA_PRIVATE_SESSION_ENABLED, request.privateSessionEnabled)
-                putStringArrayListExtra(
-                    PrivateVpnService.EXTRA_PRIVATE_SESSION_TRUSTED_PACKAGES,
-                    ArrayList(request.trustedPackages)
-                )
-                putExtra(PrivateVpnService.EXTRA_DATAPLANE_SOCKS_HOST, request.dataPlane.socksHost)
-                putExtra(PrivateVpnService.EXTRA_DATAPLANE_SOCKS_PORT, request.dataPlane.socksPort)
-                putExtra(PrivateVpnService.EXTRA_DATAPLANE_SOCKS_USERNAME, request.dataPlane.socksUsername)
-                putExtra(PrivateVpnService.EXTRA_DATAPLANE_SOCKS_PASSWORD, request.dataPlane.socksPassword)
+                putExtra(VpnRuntimeStateStore.EXTRA_OWNER, owner)
             }
-            ContextCompat.startForegroundService(appContext, intent)
+            VpnRuntimeStateStore.dispatch(owner, PendingTunnel.Xray(request)) {
+                ContextCompat.startForegroundService(appContext, intent)
+            }
             Unit
         }.onFailure { error ->
             val appError = AppErrors.fromThrowable(
@@ -84,26 +71,12 @@ class VpnController(private val appContext: Context) {
                 fallbackCode = AppErrorCode.BACKEND_003,
                 fallbackUserMessage = "Не удалось запустить VPN сервис"
             )
-            VpnRuntimeStateStore.setError(appError.toUiMessage())
+            VpnRuntimeStateStore.finishRuntimeErrorForOwner(owner, appError.toUiMessage())
         }
     }
 
-    fun disconnect(): Result<Unit> {
-        return runCatching {
-            val intent = Intent(appContext, PrivateVpnService::class.java).apply {
-                action = PrivateVpnService.ACTION_DISCONNECT
-            }
-            appContext.startService(intent)
-            Unit
-        }.onFailure { error ->
-            val appError = AppErrors.fromThrowable(
-                error = error,
-                fallbackCode = AppErrorCode.BACKEND_003,
-                fallbackUserMessage = "Не удалось отправить команду отключения"
-            )
-            VpnRuntimeStateStore.setError(appError.toUiMessage())
-        }
-    }
+    fun disconnect(): Result<Unit> =
+        VpnRuntimeStateStore.stopActive(com.privatevpn.app.profiles.model.ProfileType.XRAY_JSON)
 
     fun updateActiveProfileName(profileName: String?) {
         VpnRuntimeStateStore.setLastSelectedProfileName(profileName)

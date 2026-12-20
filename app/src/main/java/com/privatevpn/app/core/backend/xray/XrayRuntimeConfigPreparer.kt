@@ -6,7 +6,6 @@ import com.privatevpn.app.core.backend.runtime.RuntimePreparationResult
 import org.json.JSONArray
 import org.json.JSONObject
 import java.security.MessageDigest
-import java.util.Locale
 
 class XrayRuntimeConfigPreparer : RuntimeConfigPreparer {
     override fun prepare(input: RuntimePreparationInput): RuntimePreparationResult {
@@ -25,10 +24,8 @@ class XrayRuntimeConfigPreparer : RuntimeConfigPreparer {
             stageLabel = "Import pipeline"
         )
 
-        val existingDns = root.optJSONObject("dns")
-        val dnsNormalization = normalizeDnsServersForRuntime(input.dnsServers)
-        root.put("dns", buildDnsSection(dnsNormalization.servers, existingDns))
-        dnsNormalization.notes.forEach { note -> notes += note }
+        root.put("dns", XrayDnsPolicy.runtime(root.optJSONObject("dns"), input.dnsServers))
+        val ingress = clientIngress(root)
         sanitizeLegacyInbounds(
             root = root,
             notes = notes
@@ -38,13 +35,15 @@ class XrayRuntimeConfigPreparer : RuntimeConfigPreparer {
             root = root,
             input = input,
             notes = notes,
-            fallbackOutboundTag = primaryOutboundTag
+            fallbackOutboundTag = primaryOutboundTag,
+            ingress = ingress
         )
 
         applyLocalhostSocks(
             root = root,
             input = input,
-            notes = notes
+            notes = notes,
+            ingress = ingress
         )
 
         normalizeRealityKeyAliases(root = root, notes = notes)
@@ -87,93 +86,39 @@ class XrayRuntimeConfigPreparer : RuntimeConfigPreparer {
         return DEFAULT_PRIMARY_OUTBOUND_TAG
     }
 
-    private fun buildDnsSection(dnsServers: List<String>, existingDns: JSONObject?): JSONObject {
-        val servers = dnsServers
-            .map { it.trim() }
-            .filter { it.isNotBlank() }
-            .ifEmpty { listOf("1.1.1.1", "9.9.9.9") }
-
-        val dns = JSONObject().put("servers", JSONArray(servers))
-        existingDns?.optJSONObject("hosts")?.let { hosts ->
-            dns.put("hosts", JSONObject(hosts.toString()))
+    /** Match the SOCKS policy that the VPN replaces without re-opening any
+     * listener or copying credentials, ports or addresses from the import. */
+    private fun clientIngress(root: JSONObject): ClientIngress {
+        val inbounds = root.optJSONArray("inbounds") ?: JSONArray()
+        val candidates = (0 until inbounds.length()).mapNotNull { inbounds.optJSONObject(it) }
+        val source = candidates.firstOrNull {
+            it.optString("protocol") == "socks" && it.optString("tag") == "socks"
+        } ?: candidates.firstOrNull { it.optString("protocol") == "socks" }
+            ?: candidates.firstOrNull { it.optString("protocol") == "http" }
+        val tag = source?.optString("tag")?.takeIf { it.isNotBlank() } ?: "socks"
+        val rules = root.optJSONObject("routing")?.optJSONArray("rules")
+        val hasDomains = rules != null && (0 until rules.length()).any {
+            val rule = rules.optJSONObject(it)
+            rule != null && (rule.has("domain") || rule.has("domains"))
         }
-        existingDns?.optString("queryStrategy")?.takeIf { it.isNotBlank() }?.let { queryStrategy ->
-            dns.put("queryStrategy", queryStrategy)
-        }
-        existingDns?.takeIf { it.has("disableCache") }?.opt("disableCache")?.let { disableCache ->
-            dns.put("disableCache", disableCache)
-        }
-        return dns
+        // Old JSON and HAPP links can supply domain routing without a
+        // listener. Recognise hostnames for routing without replacing the
+        // original destination in that case. Respect explicit opt-out.
+        val sniffing = source?.optJSONObject("sniffing") ?: if (hasDomains) {
+            JSONObject().put("enabled", true).put("routeOnly", true)
+                .put("destOverride", JSONArray(listOf("http", "tls", "quic")))
+        } else null
+        return ClientIngress(tag, sniffing)
     }
 
-    private fun normalizeDnsServersForRuntime(dnsServers: List<String>): DnsNormalizationResult {
-        val normalized = mutableListOf<String>()
-        val notes = mutableListOf<String>()
-
-        dnsServers.forEach { raw ->
-            val value = raw.trim()
-            if (value.isBlank()) return@forEach
-
-            val lowered = value.lowercase(Locale.US)
-            if (lowered.startsWith("https://") || lowered.startsWith("http://")) {
-                val host = extractHostFromHttpUrl(value)
-                if (!host.isNullOrBlank() && isIpv4Address(host)) {
-                    normalized += host
-                    notes += "DNS compat: '$value' преобразован в '$host' (DoH-IP -> plain IP)"
-                    return@forEach
-                }
-            }
-
-            normalized += value
-        }
-
-        val distinct = normalized
-            .map { it.trim() }
-            .filter { it.isNotBlank() }
-            .distinct()
-
-        return DnsNormalizationResult(
-            servers = if (distinct.isNotEmpty()) distinct else listOf("1.1.1.1", "9.9.9.9"),
-            notes = notes
-        )
-    }
-
-    private fun extractHostFromHttpUrl(url: String): String? {
-        val trimmed = url.trim()
-        val schemeIndex = trimmed.indexOf("://")
-        if (schemeIndex <= 0) return null
-        val hostStart = schemeIndex + 3
-        if (hostStart >= trimmed.length) return null
-
-        val afterScheme = trimmed.substring(hostStart)
-        val end = afterScheme.indexOfAny(charArrayOf('/', '?', '#')).let { idx ->
-            if (idx < 0) afterScheme.length else idx
-        }
-        val hostPort = afterScheme.substring(0, end)
-        if (hostPort.isBlank()) return null
-
-        // IPv6 literal like [2001:db8::1]:443
-        if (hostPort.startsWith("[") && hostPort.contains("]")) {
-            return hostPort.substringAfter("[").substringBefore("]").trim()
-        }
-
-        return hostPort.substringBefore(":").trim()
-    }
-
-    private fun isIpv4Address(value: String): Boolean {
-        val parts = value.split(".")
-        if (parts.size != 4) return false
-        return parts.all { part ->
-            val number = part.toIntOrNull() ?: return@all false
-            number in 0..255 && part == number.toString()
-        }
-    }
+    private data class ClientIngress(val tag: String, val sniffing: JSONObject?)
 
     private fun applyDataPlaneSocks(
         root: JSONObject,
         input: RuntimePreparationInput,
         notes: MutableList<String>,
-        fallbackOutboundTag: String
+        fallbackOutboundTag: String,
+        ingress: ClientIngress
     ) {
         val dataPlane = input.dataPlaneProxy
         require(dataPlane.port in 1..65535) { "Некорректный порт внутреннего SOCKS data plane" }
@@ -210,6 +155,7 @@ class XrayRuntimeConfigPreparer : RuntimeConfigPreparer {
                     )
                     .put("udp", true)
             )
+        ingress.sniffing?.let { dataPlaneInbound.put("sniffing", it) }
         filteredInbounds.put(dataPlaneInbound)
         root.put("inbounds", filteredInbounds)
 
@@ -221,32 +167,42 @@ class XrayRuntimeConfigPreparer : RuntimeConfigPreparer {
             notes = notes
         )
         val routingRules = routing.optJSONArray("rules") ?: JSONArray()
-        val filteredRules = JSONArray()
+        val rebuiltRules = JSONArray()
+        val suffixes = XrayDnsPolicy.directSuffixes(root.optJSONObject("dns"))
+        val localEnabled = input.socksSettings.enabled && !input.privateSessionEnabled
         for (index in 0 until routingRules.length()) {
             val rule = routingRules.optJSONObject(index) ?: continue
-            val inboundTagArray = rule.optJSONArray("inboundTag")
-            val isDataPlaneRule = inboundTagArray?.let { tags ->
-                (0 until tags.length()).any { tagIndex ->
-                    tags.optString(tagIndex) == PRIVATEVPN_DATAPLANE_SOCKS_TAG
-                }
-            } ?: false
-            if (!isDataPlaneRule) {
-                filteredRules.put(rule)
+            val tags = when (val value = rule.opt("inboundTag")) {
+                is JSONArray -> (0 until value.length()).map { value.optString(it) }
+                is String -> value.split(',').map(String::trim)
+                else -> emptyList()
             }
+            // Ignore only a stale, generated catch-all from an older runtime.
+            // In particular keep domain/IP/block rules even on our own tag.
+            if (tags == listOf(PRIVATEVPN_DATAPLANE_SOCKS_TAG) &&
+                rule.optString("type") == "field" && rule.length() == 3 &&
+                (rule.optString("outboundTag") == fallbackOutboundTag ||
+                    routeTarget.kind == RouteTargetKind.BALANCER && rule.optString("balancerTag") == routeTarget.tag)
+            ) continue
+
+            XrayDnsPolicy.alignDirectRule(rule, suffixes)
+            if (ingress.tag in tags) {
+                val mapped = tags.toMutableSet()
+                mapped.add(PRIVATEVPN_DATAPLANE_SOCKS_TAG)
+                if (localEnabled) mapped.add(PRIVATEVPN_SOCKS_TAG)
+                rule.put("inboundTag", JSONArray(mapped.toList()))
+            }
+            rebuiltRules.put(rule)
         }
 
-        val dataPlaneRule = JSONObject()
-            .put("type", "field")
-            .put("inboundTag", JSONArray().put(PRIVATEVPN_DATAPLANE_SOCKS_TAG))
-
-        when (routeTarget.kind) {
-            RouteTargetKind.BALANCER -> dataPlaneRule.put("balancerTag", routeTarget.tag)
-            RouteTargetKind.OUTBOUND -> dataPlaneRule.put("outboundTag", routeTarget.tag)
-        }
-
-        val rebuiltRules = JSONArray().put(dataPlaneRule)
-        for (index in 0 until filteredRules.length()) {
-            rebuiltRules.put(filteredRules.get(index))
+        // Xray uses the first outbound implicitly when no rule matches. An
+        // unconditional outbound rule would also defeat IPIfNonMatch's
+        // second pass. Only the legacy balancer fallback needs a rule.
+        if (routeTarget.kind == RouteTargetKind.BALANCER) {
+            rebuiltRules.put(JSONObject()
+                .put("type", "field")
+                .put("inboundTag", JSONArray().put(PRIVATEVPN_DATAPLANE_SOCKS_TAG))
+                .put("balancerTag", routeTarget.tag))
         }
         routing.put("rules", rebuiltRules)
 
@@ -419,7 +375,8 @@ class XrayRuntimeConfigPreparer : RuntimeConfigPreparer {
     private fun applyLocalhostSocks(
         root: JSONObject,
         input: RuntimePreparationInput,
-        notes: MutableList<String>
+        notes: MutableList<String>,
+        ingress: ClientIngress
     ) {
         val inbounds = root.optJSONArray("inbounds") ?: JSONArray().also { root.put("inbounds", it) }
         val filtered = JSONArray()
@@ -473,6 +430,7 @@ class XrayRuntimeConfigPreparer : RuntimeConfigPreparer {
                     .put("udp", true)
             )
 
+        ingress.sniffing?.let { socksInbound.put("sniffing", it) }
         filtered.put(socksInbound)
         notes += "localhost SOCKS добавлен в runtime: 127.0.0.1:${socks.port}, auth=password"
     }
@@ -870,11 +828,6 @@ class XrayRuntimeConfigPreparer : RuntimeConfigPreparer {
     private data class RouteTarget(
         val kind: RouteTargetKind,
         val tag: String
-    )
-
-    private data class DnsNormalizationResult(
-        val servers: List<String>,
-        val notes: List<String>
     )
 
     private fun describeJsonStringField(json: JSONObject, key: String): JsonStringFieldState {

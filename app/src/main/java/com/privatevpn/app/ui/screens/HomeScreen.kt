@@ -108,7 +108,8 @@ fun HomeScreen(
     onRefreshSubscription: (String) -> Unit,
     onTransientMessage: (String) -> Unit,
     onOpenProfiles: () -> Unit,
-    onAddProfile: () -> Unit = onOpenProfiles
+    onAddProfile: () -> Unit = onOpenProfiles,
+    trafficBlocked: Boolean = false
 ) {
     val listState = rememberLazyListState()
     LaunchedEffect(scrollToTopSignal) {
@@ -130,7 +131,7 @@ fun HomeScreen(
         return
     }
 
-    if (directProfiles.isEmpty() && subscriptions.isEmpty()) {
+    if (!trafficBlocked && directProfiles.isEmpty() && subscriptions.isEmpty()) {
         NoraWelcomeScene(onAddProfile = onAddProfile)
         return
     }
@@ -146,16 +147,16 @@ fun HomeScreen(
         VpnConnectionStatus.NO_PERMISSION -> "Разрешить VPN"
         VpnConnectionStatus.CONNECTED -> "Подключено"
         VpnConnectionStatus.CONNECTING -> "Подключение"
-        VpnConnectionStatus.READY,
-        VpnConnectionStatus.ERROR -> "Подключить"
+        VpnConnectionStatus.READY -> "Подключить"
+        VpnConnectionStatus.ERROR -> if (trafficBlocked) "Отключить" else "Подключить"
     }
 
     val onPrimaryAction = when (vpnStatus) {
         VpnConnectionStatus.NO_PERMISSION -> onRequestVpnPermission
         VpnConnectionStatus.CONNECTED,
         VpnConnectionStatus.CONNECTING -> onDisconnectClick
-        VpnConnectionStatus.READY,
-        VpnConnectionStatus.ERROR -> onConnectClick
+        VpnConnectionStatus.READY -> onConnectClick
+        VpnConnectionStatus.ERROR -> if (trafficBlocked) onDisconnectClick else onConnectClick
     }
 
     // Home is deliberately a fixed connection scene. Detailed traffic lives on its own tab.
@@ -166,7 +167,7 @@ fun HomeScreen(
         NoraHomeHero(
             vpnStatus = vpnStatus,
             actionLabel = primaryButtonLabel,
-            statusLabel = statusText,
+            statusLabel = if (trafficBlocked) "Трафик закрыт" else statusText,
             onAction = onPrimaryAction
         )
         NoraActiveServerCard(
@@ -178,7 +179,13 @@ fun HomeScreen(
             endpointProtected = activeProfile?.endpointProtectionEnabled == true
         )
         NoraChangeServerCard(onClick = onOpenProfiles)
-        if (!connectionErrorMessage.isNullOrBlank()) {
+        if (trafficBlocked) {
+            Text(
+                text = "Связь потеряна. После отключения трафик пойдёт без VPN.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error
+            )
+        } else if (!connectionErrorMessage.isNullOrBlank()) {
             Text(
                 text = stringResource(R.string.home_error_prefix, connectionErrorMessage),
                 style = MaterialTheme.typography.bodySmall,
@@ -199,7 +206,7 @@ fun HomeScreen(
                 NoraHomeHero(
                     vpnStatus = vpnStatus,
                     actionLabel = primaryButtonLabel,
-                    statusLabel = statusText,
+                    statusLabel = if (trafficBlocked) "Трафик закрыт" else statusText,
                     onAction = onPrimaryAction
                 )
                 NoraActiveServerCard(
@@ -249,7 +256,7 @@ fun HomeScreen(
             }
         }
 
-        if (directProfiles.isEmpty() && subscriptions.isEmpty()) {
+        if (!trafficBlocked && directProfiles.isEmpty() && subscriptions.isEmpty()) {
             item(key = "servers_empty") {
                 Column(
                     verticalArrangement = Arrangement.spacedBy(AppSpacing.xxs)

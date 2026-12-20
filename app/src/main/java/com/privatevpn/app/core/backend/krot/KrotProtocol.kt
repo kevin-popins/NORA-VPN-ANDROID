@@ -35,9 +35,10 @@ class KrotTransportSession(
     val secureOptions: KrotSecureOptions
 ) : Closeable {
     override fun close() {
-        runCatching { secureStream.close() }
-        runCatching { tlsSocket.close() }
+        // Abort any blocked TLS writes before trying to flush or notify shutdown.
         runCatching { rawSocket.close() }
+        runCatching { tlsSocket.close() }
+        runCatching { secureStream.close() }
     }
 }
 
@@ -60,16 +61,20 @@ object KrotProtocol {
         rawSocket: Socket,
         spec: KrotConnectionSpec,
         resumeTicket: String? = null,
-        log: (String) -> Unit = {}
+        log: (String) -> Unit = {},
+        onTlsReady: () -> Unit = {},
+        tlsTimeoutMs: Int = HANDSHAKE_TIMEOUT_MS
     ): KrotTransportSession {
         val tlsName = spec.server.tlsName.ifBlank { spec.server.host }
         val tlsSocket = (SSLSocketFactory.getDefault() as SSLSocketFactory)
             .createSocket(rawSocket, tlsName, spec.server.port, true) as SSLSocket
         tlsSocket.useClientMode = true
-        tlsSocket.soTimeout = HANDSHAKE_TIMEOUT_MS
+        tlsSocket.soTimeout = tlsTimeoutMs.coerceIn(1, HANDSHAKE_TIMEOUT_MS)
         tlsSocket.sslParameters = tlsSocket.sslParameters.withSni(tlsName)
         tlsSocket.startHandshake()
-        log("KRot TLS cover established with SNI $tlsName")
+        tlsSocket.soTimeout = HANDSHAKE_TIMEOUT_MS
+        onTlsReady()
+        log("KRot TLS cover established")
 
         val keyPairGenerator = KeyPairGenerator.getInstance("EC")
         keyPairGenerator.initialize(ECGenParameterSpec("secp256r1"), secureRandom)
@@ -393,6 +398,7 @@ class KrotSecureStream(
     private var nextKeyUpdateBytes = Long.MAX_VALUE
     private var nextKeyUpdateAtMs = Long.MAX_VALUE
     private val writeLock = Any()
+    private val entropy = SecureRandom()
 
     init {
         scheduleNextKeyUpdate()
@@ -451,15 +457,15 @@ class KrotSecureStream(
         writeU32(plain, 1, payload.size.toLong())
         payload.copyInto(plain, destinationOffset = 5)
         if (paddingLength > 0) {
-            val padding = ByteArray(paddingLength).also { SecureRandom().nextBytes(it) }
+            val padding = ByteArray(paddingLength).also { entropy.nextBytes(it) }
             padding.copyInto(plain, destinationOffset = 5 + payload.size)
         }
         val seq = sendSeq++
         val encrypted = encrypt(sendKey, sendEpoch, seq, plain)
         val len = ByteArray(4)
         writeU32(len, 0, encrypted.size.toLong())
-        output.write(len)
-        output.write(encrypted)
+        // Hand the complete record to TLS in one write instead of a separate four-byte record.
+        output.write(len + encrypted)
         output.flush()
     }
 
@@ -513,14 +519,14 @@ class KrotSecureStream(
     }
 
     private fun randomInt(min: Int, max: Int): Int =
-        if (max <= min) min else SecureRandom().nextInt(max - min + 1) + min
+        if (max <= min) min else entropy.nextInt(max - min + 1) + min
 
     private fun randomLong(min: Long, max: Long): Long {
         if (max <= min) return min
         val range = max - min + 1
         var candidate: Long
         do {
-            candidate = SecureRandom().nextLong().ushr(1)
+            candidate = entropy.nextLong().ushr(1)
         } while (candidate >= Long.MAX_VALUE - (Long.MAX_VALUE % range))
         return min + candidate % range
     }

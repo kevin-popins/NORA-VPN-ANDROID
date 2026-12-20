@@ -1,7 +1,6 @@
 package com.privatevpn.app.profiles.subscriptions
 
 import android.content.Context
-import android.util.Log
 import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
@@ -10,6 +9,7 @@ import androidx.work.NetworkType
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import com.privatevpn.app.core.log.FieldLog
 import com.privatevpn.app.profiles.db.PrivateVpnDatabase
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -22,31 +22,34 @@ class SubscriptionUpdateWorker(
 ) : CoroutineWorker(appContext, params) {
 
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
-        val database = PrivateVpnDatabase.build(applicationContext)
+        val startNs = System.nanoTime()
+        FieldLog.event("sub_worker_start", "attempt" to runAttemptCount)
+        val database = PrivateVpnDatabase.shared(applicationContext)
         val repository = RoomSubscriptionRepository(
             database = database,
             appContext = applicationContext
         )
 
-        try {
-            return@withContext runCatching {
-                val results = repository.refreshAllSubscriptions(force = false)
-                val successCount = results.count { it.status != com.privatevpn.app.profiles.model.SubscriptionSyncStatus.ERROR }
-                val errorCount = results.size - successCount
-                Log.i(TAG, "Subscription auto-update finished: total=${results.size}, success=$successCount, error=$errorCount")
-                if (results.isNotEmpty() && successCount == 0) Result.retry() else Result.success()
-            }.getOrElse { error ->
-                if (error is CancellationException) throw error
-                Log.w(TAG, "Subscription auto-update failed: ${error::class.java.simpleName}")
-                Result.retry()
+        return@withContext runCatching {
+            val results = repository.refreshAllSubscriptions(force = false)
+            val successCount = results.count { it.status != com.privatevpn.app.profiles.model.SubscriptionSyncStatus.ERROR }
+            val errorCount = results.size - successCount
+            val retry = results.isNotEmpty() && successCount == 0
+            FieldLog.event("sub_worker_end", "total" to results.size, "success" to successCount,
+                "failed" to errorCount, "retry" to retry, "elapsed_ms" to (System.nanoTime() - startNs) / 1_000_000L)
+            if (retry) Result.retry() else Result.success()
+        }.getOrElse { error ->
+            val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+            if (error is CancellationException) {
+                FieldLog.event("sub_worker_cancelled", "elapsed_ms" to elapsedMs)
+                throw error
             }
-        } finally {
-            database.close()
+            FieldLog.failure("sub_worker_error", error, "retry" to true, "elapsed_ms" to elapsedMs)
+            Result.retry()
         }
     }
 
     companion object {
-        private const val TAG = "SubscriptionWorker"
         private const val WORK_NAME = "privatevpn_subscription_auto_update"
         private const val REPEAT_INTERVAL_MINUTES = 15L
 
@@ -73,6 +76,7 @@ class SubscriptionUpdateWorker(
                 ExistingPeriodicWorkPolicy.UPDATE,
                 request
             )
+            FieldLog.event("sub_worker_scheduled", "minutes" to REPEAT_INTERVAL_MINUTES)
         }
     }
 }

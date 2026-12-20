@@ -1,5 +1,6 @@
 package com.privatevpn.app.profiles.subscriptions
 
+import com.privatevpn.app.profiles.model.ProfileType
 import com.privatevpn.app.profiles.model.VpnProfile
 import org.json.JSONArray
 import org.json.JSONObject
@@ -48,6 +49,12 @@ object SubscriptionProfileIdentity {
     private fun fingerprint(profile: VpnProfile): String {
         val raw = profile.sourceRaw.trim()
         val normalized = profile.normalizedJson.orEmpty()
+        // The enclosing subscription scopes this identifier. A rotation updates the
+        // credential, route policy and endpoint without losing the user's selection.
+        if (profile.type == ProfileType.KROT) {
+            val id = runCatching { JSONObject(normalized).getString("profile_id") }.getOrNull()
+            if (!id.isNullOrBlank()) return "krot:$id"
+        }
         val payload = when {
             raw.startsWith("vmess://", true) -> {
                 val decoded = runCatching {
